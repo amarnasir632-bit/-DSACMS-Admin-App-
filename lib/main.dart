@@ -24,6 +24,7 @@ const roleLabels = {
 
 class Api {
   String? token;
+  void Function()? onUnauthorized;
   Future<dynamic> call(String path,
       {String method = 'GET', Object? body, Duration timeout = const Duration(seconds: 30)}) async {
     final req = http.Request(method, Uri.parse('$kApi$path'));
@@ -33,7 +34,14 @@ class Api {
       req.headers['Content-Type'] = 'application/json';
       req.body = jsonEncode(body);
     }
-    final res = await http.Response.fromStream(await req.send().timeout(timeout));
+    http.Response res;
+    try {
+      res = await http.Response.fromStream(await req.send().timeout(timeout));
+    } on TimeoutException {
+      throw ApiError(0, 'انتهت مهلة الاتصال بالخادم. تحقق من الإنترنت وحاول مجدداً.');
+    } on SocketException {
+      throw ApiError(0, 'تعذر الاتصال بالخادم. تحقق من الإنترنت وحاول مجدداً.');
+    }
     dynamic data;
     try {
       data = res.body.isEmpty ? null : jsonDecode(res.body);
@@ -44,6 +52,7 @@ class Api {
       final msg = (data is Map && (data['error'] ?? data['message']) != null)
           ? '${data['error'] ?? data['message']}'
           : 'خطأ في الخادم (${res.statusCode})';
+      if (res.statusCode == 401 && token != null) onUnauthorized?.call();
       throw ApiError(res.statusCode, msg);
     }
     return data;
@@ -87,7 +96,7 @@ Future<void> audit(String action, String entity) async {
 
 String fmtDate(dynamic v) {
   if (v == null) return '—';
-  final d = DateTime.tryParse('$v'.replaceFirst(' ', 'T'));
+  final d = DateTime.tryParse('$v'.replaceFirst(' ', 'T'))?.toLocal();
   if (d == null) return '$v';
   const months = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
   const days = ['الاثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت','الأحد'];
@@ -171,11 +180,20 @@ class _GateState extends State<Gate> {
   }
 
   Future<void> _restore() async {
-    final raw = await storage.read(key: 'session');
-    if (raw != null) {
-      final j = jsonDecode(raw) as Map<String, dynamic>;
-      session = Session(j['username'], j['name'], j['role'], j['token'], false);
-      api.token = session!.token;
+    try {
+      final raw = await storage.read(key: 'session');
+      if (raw != null) {
+        final j = jsonDecode(raw) as Map<String, dynamic>;
+        if (j['token'] != null && '${j['token']}'.isNotEmpty) {
+          session = Session('${j['username'] ?? ''}', '${j['name'] ?? j['username'] ?? ''}',
+              '${j['role'] ?? ''}', '${j['token']}', false);
+          api.token = session!.token;
+        }
+      }
+    } catch (_) {
+      session = null;
+      api.token = null;
+      await storage.delete(key: 'session');
     }
     if (mounted) setState(() => loading = false);
   }
@@ -204,6 +222,10 @@ class _LoginPageState extends State<LoginPage> {
   String? err;
 
   Future<void> login() async {
+    if (user.text.trim().isEmpty || pass.text.isEmpty) {
+      setState(() => err = 'أدخل اسم المستخدم وكلمة المرور.');
+      return;
+    }
     setState(() { busy = true; err = null; });
     try {
       final r = await api.call('/auth/login', method: 'POST',
@@ -222,7 +244,9 @@ class _LoginPageState extends State<LoginPage> {
       }
       widget.onDone();
     } catch (e) {
-      setState(() => err = 'بيانات الدخول غير صحيحة أو تعذر الاتصال. تحقق وحاول مرة أخرى.');
+      setState(() => err = (e is ApiError && e.status == 0)
+          ? e.message
+          : 'بيانات الدخول غير صحيحة. تحقق من اسم المستخدم أو كلمة المرور وحاول مرة أخرى.');
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -368,6 +392,12 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    api.onUnauthorized = () {
+      if (mounted && session != null) {
+        snack(context, 'انتهت الجلسة. سجّل الدخول مجدداً.', error: true);
+        logout();
+      }
+    };
     refresh();
   }
 
@@ -391,6 +421,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> logout() async {
+    if (session == null) { widget.onLogout(); return; }
     await audit('تسجيل خروج', session?.username ?? '');
     session = null;
     api.token = null;
@@ -497,11 +528,14 @@ class Overview extends StatelessWidget {
       ('منشورة', count((m) => m['status'] == 'published'), Icons.publish),
       ('مسودات', count((m) => m['status'] == 'draft'), Icons.edit_note),
       ('مؤرشفة', count((m) => m['status'] == 'archived'), Icons.archive),
-      ('بملفات صوتية', count((m) => m['audio_url'] != null), Icons.audiotrack),
+      ('بملفات صوتية', count((m) => '${m['audio_url'] ?? ''}'.isNotEmpty), Icons.audiotrack),
       ('التصنيفات', categories.length, Icons.folder),
       if (isAdmin) ('المستخدمون', users.length, Icons.people),
     ];
-    final recent = materials.take(5).toList();
+    final recent = [...materials]
+      ..sort((a, b) => '${b['published_at'] ?? b['created_at'] ?? ''}'
+          .compareTo('${a['published_at'] ?? a['created_at'] ?? ''}'));
+    final recent5 = recent.take(5).toList();
     return ListView(padding: const EdgeInsets.all(16), children: [
       GridView.count(
         crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
@@ -526,7 +560,7 @@ class Overview extends StatelessWidget {
       ]),
       const SizedBox(height: 20),
       const Text('أحدث المواد', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
-      for (final m in recent)
+      for (final m in recent5)
         ListTile(
           leading: const Icon(Icons.audiotrack, color: kGold),
           title: Text('${m['title'] ?? 'بدون عنوان'}', maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -688,7 +722,7 @@ class _MaterialEditorState extends State<MaterialEditor> {
   String type = 'audio';
   String status = 'published';
   DateTime date = DateTime.now();
-  double fontSize = 18, lineHeight = 1.8;
+  double fontSize = 1.125, lineHeight = 2;
   bool preview = false;
 
   @override
@@ -698,11 +732,12 @@ class _MaterialEditorState extends State<MaterialEditor> {
     if (m != null) {
       audioUrl.text = '${m['audio_url'] ?? ''}';
       pdfUrl.text = '${m['document_url'] ?? ''}';
-      duration.text = '${m['duration_seconds'] ?? m['duration'] ?? ''}';
+      final dur = int.tryParse('${m['duration_seconds'] ?? m['duration'] ?? ''}') ?? 0;
+      duration.text = dur > 0 ? '$dur' : '';
       title.text = '${m['title'] ?? ''}';
       author.text = '${m['author'] ?? ''}';
       description.text = '${m['description'] ?? ''}';
-      keywords.text = (m['keywords'] is List) ? (m['keywords'] as List).join('، ') : '';
+      keywords.text = (m['keywords'] is List) ? (m['keywords'] as List).join('، ') : '${m['keywords'] ?? ''}';
       archiveUrl.text = '${m['archive_url'] ?? ''}';
       body.text = (m['body'] is List) ? (m['body'] as List).join('\n\n') : '${m['body'] ?? ''}';
       categoryId = m['category_id']?.toString();
@@ -712,8 +747,18 @@ class _MaterialEditorState extends State<MaterialEditor> {
       storageKey = m['storage_key']?.toString();
       final rs = m['reading_settings'];
       if (rs is Map) {
-        fontSize = double.tryParse('${rs['fontSize'] ?? 18}') ?? 18;
-        lineHeight = double.tryParse('${rs['lineHeight'] ?? 1.8}') ?? 1.8;
+        const sizes = [1.0, 1.125, 1.25, 1.5, 1.75];
+        const heights = [1.7, 2.0, 2.4, 2.8, 3.2];
+        final fs = double.tryParse('${rs['fontSize'] ?? ''}');
+        final lh = double.tryParse('${rs['lineHeight'] ?? ''}');
+        if (fs != null && sizes.contains(fs)) fontSize = fs;
+        if (lh != null && heights.contains(lh)) lineHeight = lh;
+      }
+      if (!['audio', 'article', 'book'].contains(type)) type = 'audio';
+      if (!['published', 'draft', 'archived'].contains(status)) status = 'published';
+      if (categoryId != null &&
+          !widget.categories.any((c) => '${c['id']}' == categoryId)) {
+        categoryId = null;
       }
     }
   }
@@ -750,23 +795,43 @@ class _MaterialEditorState extends State<MaterialEditor> {
         'title': title.text.trim().isEmpty ? name : title.text.trim(),
         'description': description.text.trim(),
       });
-      final uploadUrl = prepared['uploadUrl'] as String?;
+      var uploadUrl = prepared['uploadUrl'] as String?;
       if (uploadUrl == null) throw Exception('تعذر تجهيز رابط الرفع حالياً.');
-      final isR2 = uploadUrl.contains('r2.cloudflarestorage.com') || uploadUrl.contains('X-Amz-Signature=');
-      final req = http.StreamedRequest('PUT', Uri.parse(uploadUrl));
-      req.contentLength = size;
-      req.headers['Content-Type'] = contentType;
-      if (!isR2 && api.token != null) req.headers['Authorization'] = 'Bearer ${api.token}';
-      var sent = 0;
-      f.openRead().listen((chunk) {
-        sent += chunk.length;
-        if (mounted) setState(() {
-          uploadProgress = size == 0 ? 1 : sent / size;
-          uploadMsg = 'جارٍ رفع الملف… ${(uploadProgress! * 100).round()}٪';
-        });
-        req.sink.add(chunk);
-      }, onDone: () => req.sink.close(), onError: (e) => req.sink.addError(e));
-      final res = await http.Response.fromStream(await req.send());
+      var usedArchive = prepared['provider'] == 'internet-archive-fallback';
+      var uploadToken = (usedArchive ? prepared['archiveUploadToken'] : prepared['uploadToken'])?.toString();
+      if (usedArchive && size > (int.tryParse('${prepared['archiveMaxBytes'] ?? 0}') ?? 0)) {
+        throw Exception('تعذر R2 والملف أكبر من الحد المسموح للأرشيف الاحتياطي (90 ميغابايت).');
+      }
+      Future<http.Response> put(String url, String? token) async {
+        final isR2 = url.contains('r2.cloudflarestorage.com') || url.contains('X-Amz-Signature=');
+        final req = http.StreamedRequest('PUT', Uri.parse(url));
+        req.contentLength = size;
+        req.headers['Content-Type'] = contentType;
+        final bearer = token ?? api.token;
+        if (!isR2 && bearer != null) req.headers['Authorization'] = 'Bearer $bearer';
+        var sent = 0;
+        f.openRead().listen((chunk) {
+          sent += chunk.length;
+          if (mounted) setState(() {
+            uploadProgress = size == 0 ? 1 : sent / size;
+            uploadMsg = 'جارٍ رفع الملف… ${((size == 0 ? 1 : sent / size) * 100).round()}٪';
+          });
+          req.sink.add(chunk);
+        }, onDone: () => req.sink.close(), onError: (e) => req.sink.addError(e));
+        return http.Response.fromStream(await req.send());
+      }
+
+      var res = await put(uploadUrl, uploadToken);
+      if ((res.statusCode < 200 || res.statusCode >= 300) &&
+          !usedArchive && prepared['archiveUploadUrl'] != null) {
+        if (size > (int.tryParse('${prepared['archiveMaxBytes'] ?? 0}') ?? 0)) {
+          throw Exception('تعذر الرفع إلى R2، والملف أكبر من الحد المسموح للأرشيف الاحتياطي (90 ميغابايت).');
+        }
+        usedArchive = true;
+        uploadUrl = '${prepared['archiveUploadUrl']}';
+        if (mounted) setState(() => uploadMsg = 'تعذر الحفظ في R2؛ جارٍ التحويل إلى أرشيف الإنترنت…');
+        res = await put(uploadUrl, prepared['archiveUploadToken']?.toString());
+      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw Exception('فشل الرفع (${res.statusCode}). تحقق من الاتصال وإعدادات R2.');
       }
@@ -778,8 +843,11 @@ class _MaterialEditorState extends State<MaterialEditor> {
       if (fileUrl == null) throw Exception('اكتمل النقل لكن لم يُرجع التخزين رابطاً صالحاً.');
       setState(() {
         if (isPdf) { pdfUrl.text = fileUrl!; } else { audioUrl.text = fileUrl!; }
-        storageKey = prepared['storageKey']?.toString();
-        uploadMsg = 'تم حفظ الملف في Cloudflare R2 وإدراج رابطه تلقائياً.';
+        storageKey = usedArchive ? null : prepared['storageKey']?.toString();
+        if (usedArchive) archiveUrl.text = fileUrl!;
+        uploadMsg = usedArchive
+            ? 'تعذر R2؛ حُفظ الملف في أرشيف الإنترنت وأُدرج رابطه الاحتياطي.'
+            : 'تم حفظ الملف في Cloudflare R2 وإدراج رابطه تلقائياً.';
         uploadProgress = null;
       });
       if (mounted) snack(context, 'تم رفع الملف بنجاح.');
@@ -814,7 +882,7 @@ class _MaterialEditorState extends State<MaterialEditor> {
       'archiveUrl': archiveUrl.text.trim().isEmpty ? null : archiveUrl.text.trim(),
       'archiveStatus': storageKey != null ? 'UPLOADED_TO_R2' : 'ARCHIVED',
       'body': body.text.split(RegExp(r'\n\s*\n')).map((p) => p.trim()).where((p) => p.isNotEmpty).toList(),
-      'readingSettings': {'fontSize': fontSize.round(), 'lineHeight': lineHeight},
+      'readingSettings': {'fontSize': fontSize, 'lineHeight': lineHeight},
       'keywords': keywords.text.split(RegExp(r'[،,]')).map((k) => k.trim()).where((k) => k.isNotEmpty).toList(),
       'durationSeconds': int.tryParse(duration.text.trim()) ?? 0,
       'status': status,
@@ -881,7 +949,8 @@ class _MaterialEditorState extends State<MaterialEditor> {
         TextField(controller: author, maxLength: 100, decoration: dec('المؤلف *')),
         const SizedBox(height: 10),
         DropdownButtonFormField<String>(
-          value: categoryId,
+          key: ValueKey('cat-$categoryId'),
+          initialValue: categoryId,
           decoration: dec('التصنيف *'),
           items: [for (final c in widget.categories)
             DropdownMenuItem(value: '${c['id']}', child: Text('${c['name']}'))],
@@ -904,7 +973,8 @@ class _MaterialEditorState extends State<MaterialEditor> {
           },
         ),
         DropdownButtonFormField<String>(
-          value: type,
+          key: ValueKey('type-$type'),
+          initialValue: type,
           decoration: dec('نوع المحتوى'),
           items: const [
             DropdownMenuItem(value: 'audio', child: Text('صوتية')),
@@ -937,20 +1007,43 @@ class _MaterialEditorState extends State<MaterialEditor> {
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(color: Colors.white, border: Border.all(color: kGold)),
-            child: Text(body.text, style: TextStyle(fontSize: fontSize, height: lineHeight)),
+            child: Text(body.text, style: TextStyle(fontSize: fontSize * 16, height: lineHeight)),
           )
         else
           TextField(controller: body, maxLines: 10,
               decoration: dec('النص الكامل (Markdown)', hint: 'ضع كل فقرة في سطر مستقل')),
         const SizedBox(height: 12),
-        Text('حجم الخط: ${fontSize.round()}'),
-        Slider(value: fontSize, min: 14, max: 28, divisions: 14,
-            onChanged: (v) => setState(() => fontSize = v)),
-        Text('تباعد الأسطر: ${lineHeight.toStringAsFixed(1)}'),
-        Slider(value: lineHeight, min: 1.2, max: 2.6, divisions: 14,
-            onChanged: (v) => setState(() => lineHeight = v)),
+        DropdownButtonFormField<double>(
+          key: ValueKey('fs-$fontSize'),
+          initialValue: fontSize,
+          decoration: dec('حجم الخط'),
+          items: const [
+            DropdownMenuItem(value: 1.0, child: Text('صغير')),
+            DropdownMenuItem(value: 1.125, child: Text('متوسط')),
+            DropdownMenuItem(value: 1.25, child: Text('كبير')),
+            DropdownMenuItem(value: 1.5, child: Text('كبير جداً')),
+            DropdownMenuItem(value: 1.75, child: Text('الأكبر')),
+          ],
+          onChanged: (v) => setState(() => fontSize = v ?? 1.125),
+        ),
+        const SizedBox(height: 10),
+        DropdownButtonFormField<double>(
+          key: ValueKey('lh-$lineHeight'),
+          initialValue: lineHeight,
+          decoration: dec('تباعد الأسطر'),
+          items: const [
+            DropdownMenuItem(value: 1.7, child: Text('ضيق')),
+            DropdownMenuItem(value: 2.0, child: Text('عادي')),
+            DropdownMenuItem(value: 2.4, child: Text('واسع')),
+            DropdownMenuItem(value: 2.8, child: Text('واسع جداً')),
+            DropdownMenuItem(value: 3.2, child: Text('الأوسع')),
+          ],
+          onChanged: (v) => setState(() => lineHeight = v ?? 2),
+        ),
+        const SizedBox(height: 10),
         DropdownButtonFormField<String>(
-          value: status,
+          key: ValueKey('status-$status'),
+          initialValue: status,
           decoration: dec('حالة النشر'),
           items: const [
             DropdownMenuItem(value: 'published', child: Text('منشور — يظهر للزوار')),
@@ -1115,7 +1208,7 @@ class _MushafPageState extends State<MushafPage> {
     try {
       final r = await api.call('/mushaf/playlist');
       items = ((r['items'] ?? []) as List).map((e) => Map<String, dynamic>.from(e)).toList()
-        ..sort((a, b) => (a['start_ayah'] as num).compareTo(b['start_ayah'] as num));
+        ..sort((a, b) => ((a['start_ayah'] as num?) ?? 0).compareTo((b['start_ayah'] as num?) ?? 0));
     } catch (e) {
       if (mounted) snack(context, 'تعذر تحميل القائمة: $e', error: true);
     } finally {
@@ -1147,6 +1240,15 @@ class _MushafPageState extends State<MushafPage> {
   }
 
   Future<void> save() async {
+    for (final e in items) {
+      final s = int.tryParse('${e['start_ayah']}'), en = int.tryParse('${e['end_ayah']}');
+      if (s == null || en == null || s < 1 || en > 286 || s > en) {
+        snack(context, 'نطاق آيات غير صحيح في «${e['title'] ?? ''}» (1–286).', error: true);
+        return;
+      }
+      e['start_ayah'] = s;
+      e['end_ayah'] = en;
+    }
     setState(() => busy = true);
     try {
       await api.call('/mushaf/playlist', method: 'PUT', body: {
@@ -1179,7 +1281,8 @@ class _MushafPageState extends State<MushafPage> {
       ),
       const SizedBox(height: 16),
       DropdownButtonFormField<String>(
-        value: selectedId,
+        key: ValueKey('sel-$selectedId'),
+        initialValue: selectedId,
         decoration: dec('إضافة تسجيل منشور'),
         items: [for (final m in candidates)
           DropdownMenuItem(value: '${m['id']}',
@@ -1272,7 +1375,7 @@ class _LecturesPageState extends State<LecturesPage> {
   Future<void> load() async {
     try {
       final r = await api.call('/lectures');
-      lectures = (r is List ? r : []) as List<dynamic>;
+      lectures = r is List ? r : [];
       lectures.sort((a, b) => '${a['lecture_date']}'.compareTo('${b['lecture_date']}'));
     } catch (e) {
       if (mounted) snack(context, 'تعذر تحميل جدول المحاضرات: $e', error: true);
@@ -1330,7 +1433,8 @@ class _LecturesPageState extends State<LecturesPage> {
             },
           ),
           DropdownButtonFormField<String>(
-            value: prayer,
+            key: ValueKey('prayer-$prayer'),
+            initialValue: prayer,
             decoration: dec('وقت الصلاة'),
             items: [for (final p in prayers) DropdownMenuItem(value: p, child: Text(p))],
             onChanged: (v) => setState(() => prayer = v ?? prayer),
@@ -1393,7 +1497,7 @@ class QuestionsPage extends StatefulWidget {
 class _QuestionsPageState extends State<QuestionsPage> {
   List<dynamic> pending = [], answered = [];
   bool loading = true;
-  static const cats = ['العقيدة', 'الفقه', 'التفسير', 'الحديث', 'السيرة', 'الأخلاق والتزكية', 'عام'];
+  static const cats = ['عام', 'العقيدة', 'العبادات', 'الأسرة', 'المعاملات', 'الآداب والسلوك', 'أخرى'];
 
   @override
   void initState() { super.initState(); load(); }
@@ -1430,7 +1534,8 @@ class _QuestionsPageState extends State<QuestionsPage> {
             Text('${q['question_text'] ?? ''}', style: const TextStyle(fontSize: 16)),
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
-              value: category,
+              key: ValueKey('qcat-$category'),
+              initialValue: category,
               decoration: dec('تصنيف السؤال'),
               items: [for (final x in cats) DropdownMenuItem(value: x, child: Text(x))],
               onChanged: (v) => setLocal(() => category = v ?? 'عام'),
@@ -1441,6 +1546,10 @@ class _QuestionsPageState extends State<QuestionsPage> {
             Wrap(spacing: 8, children: [
               FilledButton(
                 onPressed: () async {
+                  if (answerCtrl.text.trim().isEmpty && '${q['answer_audio_url'] ?? ''}'.isEmpty) {
+                    snack(context, 'اكتب الإجابة أولاً.', error: true);
+                    return;
+                  }
                   try {
                     await api.call('/questions/sheikh/${q['id']}/category',
                         method: 'PATCH', body: {'category': category});
@@ -1448,7 +1557,9 @@ class _QuestionsPageState extends State<QuestionsPage> {
                         '/questions/sheikh/${q['id']}/${isAnswered ? 'edit' : 'answer'}',
                         method: 'PATCH',
                         body: {'answer_text': answerCtrl.text, 'answer_audio_url': q['answer_audio_url']});
-                    await audit(isAnswered ? 'تعديل إجابة' : 'نشر إجابة', '${q['question_text']}'.substring(0, 40));
+                    final qt = '${q['question_text'] ?? ''}';
+                    await audit(isAnswered ? 'تعديل إجابة' : 'نشر إجابة',
+                        qt.length > 40 ? qt.substring(0, 40) : qt);
                     if (mounted) snack(context, 'تم حفظ الإجابة.');
                     await load();
                   } catch (e) {
@@ -1527,6 +1638,11 @@ class _UsersPageState extends State<UsersPage> {
       snack(context, p ?? 'جميع الحقول مطلوبة لإنشاء مستخدم.', error: true);
       return;
     }
+    if (widget.users.any((u) =>
+        '${u['username']}'.toLowerCase() == username.text.trim().toLowerCase())) {
+      snack(context, 'اسم المستخدم مستخدم مسبقاً.', error: true);
+      return;
+    }
     try {
       await api.call('/auth/users', method: 'POST', body: {
         'name': name.text.trim(),
@@ -1570,7 +1686,8 @@ class _UsersPageState extends State<UsersPage> {
               decoration: dec('كلمة المرور *', hint: '8+ أحرف مع رقم وحرف كبير')),
           const SizedBox(height: 10),
           DropdownButtonFormField<String>(
-            value: role,
+            key: ValueKey('role-$role'),
+            initialValue: role,
             decoration: dec('الدور'),
             items: [for (final r in roles)
               DropdownMenuItem(value: r, child: Text(roleLabels[r] ?? r))],
