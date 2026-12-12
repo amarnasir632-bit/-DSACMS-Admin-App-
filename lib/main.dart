@@ -770,7 +770,7 @@ class _MaterialEditorState extends State<MaterialEditor> {
   }
 
   Future<void> pickAndUpload(bool isPdf) async {
-    final picked = await FilePicker.platform.pickFiles(
+    final picked = await FilePicker.pickFiles(
       type: isPdf ? FileType.custom : FileType.audio,
       allowedExtensions: isPdf ? ['pdf'] : null,
       withData: false,
