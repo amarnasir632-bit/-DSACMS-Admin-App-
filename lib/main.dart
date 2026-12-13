@@ -773,11 +773,10 @@ class _MaterialEditorState extends State<MaterialEditor> {
     final picked = await FilePicker.pickFiles(
       type: isPdf ? FileType.custom : FileType.audio,
       allowedExtensions: isPdf ? ['pdf'] : null,
-      withData: false,
     );
-    if (picked == null || picked.files.single.path == null) return;
-    final f = File(picked.files.single.path!);
-    final name = picked.files.single.name;
+    if (picked.isEmpty || picked.single.path == null) return;
+    final f = File(picked.single.path!);
+    final name = picked.single.name;
     final size = await f.length();
     if (size > 500 * 1024 * 1024) {
       if (mounted) snack(context, 'الحد الأقصى لحجم الملف 500 ميغابايت.', error: true);
