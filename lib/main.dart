@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -57,6 +58,16 @@ class Api {
     }
     return data;
   }
+
+  Future<Uint8List> bytes(String path) async {
+    final res = await http.get(Uri.parse('$kApi$path'), headers: {
+      if (token != null) 'Authorization': 'Bearer $token',
+    }).timeout(const Duration(seconds: 30));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw ApiError(res.statusCode, 'تعذر تحميل الصورة (${res.statusCode}).');
+    }
+    return res.bodyBytes;
+  }
 }
 
 class ApiError implements Exception {
@@ -70,10 +81,17 @@ class ApiError implements Exception {
 class Session {
   final String username, name, role, token;
   final bool mustChangePassword;
-  Session(this.username, this.name, this.role, this.token, this.mustChangePassword);
-  bool get isAdmin => role == 'admin' || role == 'site_admin';
-  bool get isSheikh => role.toLowerCase() == 'sheikh';
-  bool get isManager => isAdmin || role == 'manager';
+  // الصلاحيات الفعلية من الخادم (الدور + منح/سحب فردي) — الخادم هو المرجع،
+  // والتطبيق يعرض فقط ما يستطيع الحساب فعله فعلاً.
+  final List<String> permissions;
+  Session(this.username, this.name, this.role, this.token, this.mustChangePassword,
+      [this.permissions = const []]);
+  bool can(String permission) =>
+      role.toLowerCase() == 'admin' || permissions.contains(permission);
+  bool get isAdmin => can('users.manage');
+  bool get isSheikh => can('questions.answer');
+  bool get isManager => can('content.write');
+  bool get isDeveloper => can('app_releases.manage');
 }
 
 final api = Api();
@@ -186,8 +204,24 @@ class _GateState extends State<Gate> {
         final j = jsonDecode(raw) as Map<String, dynamic>;
         if (j['token'] != null && '${j['token']}'.isNotEmpty) {
           session = Session('${j['username'] ?? ''}', '${j['name'] ?? j['username'] ?? ''}',
-              '${j['role'] ?? ''}', '${j['token']}', false);
+              '${j['role'] ?? ''}', '${j['token']}', false,
+              [for (final x in (j['permissions'] as List? ?? [])) '$x']);
           api.token = session!.token;
+          // تحديث الصلاحيات من الخادم عند كل فتح: تغيير الدور/المنح يسري فوراً.
+          try {
+            final me = await api.call('/auth/me');
+            if (me is Map) {
+              session = Session('${me['username'] ?? session!.username}',
+                  '${me['name'] ?? session!.name}', '${me['role'] ?? session!.role}',
+                  session!.token, false,
+                  [for (final x in (me['permissions'] as List? ?? [])) '$x']);
+              await storage.write(key: 'session', value: jsonEncode({
+                'username': session!.username, 'name': session!.name,
+                'role': session!.role, 'token': session!.token,
+                'permissions': session!.permissions,
+              }));
+            }
+          } catch (_) { /* بلا إنترنت: نكمل بالصلاحيات المحفوظة */ }
         }
       }
     } catch (_) {
@@ -232,11 +266,13 @@ class _LoginPageState extends State<LoginPage> {
           body: {'username': user.text.trim(), 'password': pass.text});
       final u = r['user'] as Map<String, dynamic>;
       session = Session('${u['username']}', '${u['name'] ?? u['username']}',
-          '${u['role']}', '${r['token']}', u['mustChangePassword'] == true);
+          '${u['role']}', '${r['token']}', u['mustChangePassword'] == true,
+          [for (final x in (u['permissions'] as List? ?? [])) '$x']);
       api.token = session!.token;
       await storage.write(key: 'session', value: jsonEncode({
         'username': session!.username, 'name': session!.name,
         'role': session!.role, 'token': session!.token,
+        'permissions': session!.permissions,
       }));
       await audit('تسجيل دخول', session!.username);
       if (session!.mustChangePassword && mounted) {
@@ -376,16 +412,23 @@ class _HomePageState extends State<HomePage> {
   bool loading = true;
   String? error;
 
+  // تطبيق واحد لكل الحسابات: الأقسام تظهر حسب صلاحيات الحساب فقط.
+  // الشيخ يرى الأسئلة، المطوّر يرى بلاغات التطبيق وأسئلته وإصداراته،
+  // مدير المحتوى يرى المحتوى، ومدير النظام يرى الكل.
   List<(String, IconData)> get tabs => [
         ('نظرة عامة', Icons.dashboard),
-        ('المحتوى', Icons.library_books),
-        ('إضافة مادة', Icons.add_circle),
-        ('التصنيفات', Icons.folder),
-        if (session!.isManager || session!.isSheikh) ('قائمة التلاوة', Icons.playlist_play),
-        if (session!.isManager) ('المحاضرات', Icons.event),
-        if (session!.isSheikh) ('الأسئلة', Icons.question_answer),
-        if (session!.isAdmin) ('المستخدمون', Icons.people),
-        if (session!.isAdmin) ('سجل العمليات', Icons.list_alt),
+        if (session!.can('content.write') || session!.can('content.publish') ||
+            session!.can('content.delete'))
+          ('المحتوى', Icons.library_books),
+        if (session!.can('content.write')) ('إضافة مادة', Icons.add_circle),
+        if (session!.can('categories.write')) ('التصنيفات', Icons.folder),
+        if (session!.can('content.write')) ('قائمة التلاوة', Icons.playlist_play),
+        if (session!.can('content.write')) ('المحاضرات', Icons.event),
+        if (session!.can('questions.answer') || session!.can('questions.moderate'))
+          ('الأسئلة', Icons.question_answer),
+        if (session!.isDeveloper) ('تطبيق خُطبة', Icons.phone_android),
+        if (session!.can('users.manage')) ('المستخدمون', Icons.people),
+        if (session!.can('audit.view')) ('سجل العمليات', Icons.list_alt),
         ('حسابي', Icons.account_circle),
       ];
 
@@ -407,7 +450,7 @@ class _HomePageState extends State<HomePage> {
       final r = await Future.wait([
         api.call('/materials'),
         api.call('/categories'),
-        if (session!.isAdmin) api.call('/auth/users').catchError((_) => []),
+        if (session!.can('users.manage')) api.call('/auth/users').catchError((_) => []),
       ]);
       materials = (r[0] is List ? r[0] : (r[0]['items'] ?? [])) as List<dynamic>;
       categories = (r[1] is List ? r[1] : (r[1]['items'] ?? [])) as List<dynamic>;
@@ -433,7 +476,7 @@ class _HomePageState extends State<HomePage> {
     switch (title) {
       case 'نظرة عامة':
         return Overview(materials: materials, categories: categories, users: users,
-            isAdmin: session!.isAdmin, go: (t) {
+            isAdmin: session!.can('users.manage'), go: (t) {
           final i = tabs.indexWhere((e) => e.$1 == t);
           if (i >= 0) setState(() => index = i);
         });
@@ -441,7 +484,7 @@ class _HomePageState extends State<HomePage> {
         return ContentList(materials: materials, categories: categories, refresh: refresh);
       case 'إضافة مادة':
         return MaterialEditor(categories: categories, refresh: refresh,
-            done: () => setState(() => index = 1));
+            done: () => setState(() => index = tabs.indexWhere((e) => e.$1 == 'المحتوى').clamp(0, tabs.length - 1)));
       case 'التصنيفات':
         return CategoriesPage(categories: categories, materials: materials, refresh: refresh);
       case 'قائمة التلاوة':
@@ -450,6 +493,8 @@ class _HomePageState extends State<HomePage> {
         return LecturesPage();
       case 'الأسئلة':
         return QuestionsPage();
+      case 'تطبيق خُطبة':
+        return DeveloperPage();
       case 'المستخدمون':
         return UsersPage(users: users, refresh: refresh);
       case 'سجل العمليات':
@@ -554,9 +599,16 @@ class Overview extends StatelessWidget {
       ),
       const SizedBox(height: 16),
       Wrap(spacing: 8, runSpacing: 8, children: [
-        FilledButton.icon(onPressed: () => go('إضافة مادة'), icon: const Icon(Icons.add), label: const Text('إضافة مادة')),
-        OutlinedButton.icon(onPressed: () => go('المحتوى'), icon: const Icon(Icons.search), label: const Text('إدارة المحتوى')),
-        OutlinedButton.icon(onPressed: () => go('التصنيفات'), icon: const Icon(Icons.folder), label: const Text('التصنيفات')),
+        if (session!.can('content.write'))
+          FilledButton.icon(onPressed: () => go('إضافة مادة'), icon: const Icon(Icons.add), label: const Text('إضافة مادة')),
+        if (session!.can('content.write') || session!.can('content.publish'))
+          OutlinedButton.icon(onPressed: () => go('المحتوى'), icon: const Icon(Icons.search), label: const Text('إدارة المحتوى')),
+        if (session!.can('categories.write'))
+          OutlinedButton.icon(onPressed: () => go('التصنيفات'), icon: const Icon(Icons.folder), label: const Text('التصنيفات')),
+        if (session!.can('questions.answer') || session!.can('questions.moderate'))
+          FilledButton.icon(onPressed: () => go('الأسئلة'), icon: const Icon(Icons.question_answer), label: const Text('أسئلة الشيخ')),
+        if (session!.isDeveloper)
+          FilledButton.icon(onPressed: () => go('تطبيق خُطبة'), icon: const Icon(Icons.phone_android), label: const Text('بلاغات التطبيق وأسئلته')),
       ]),
       const SizedBox(height: 20),
       const Text('أحدث المواد', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
@@ -770,13 +822,13 @@ class _MaterialEditorState extends State<MaterialEditor> {
   }
 
   Future<void> pickAndUpload(bool isPdf) async {
-    final picked = await FilePicker.pickFiles(
+    final picked = await FilePicker.platform.pickFiles(
       type: isPdf ? FileType.custom : FileType.audio,
       allowedExtensions: isPdf ? ['pdf'] : null,
     );
-    if (picked.isEmpty || picked.single.path == null) return;
-    final f = File(picked.single.path!);
-    final name = picked.single.name;
+    if (picked == null || picked.files.isEmpty || picked.files.single.path == null) return;
+    final f = File(picked.files.single.path!);
+    final name = picked.files.single.name;
     final size = await f.length();
     if (size > 500 * 1024 * 1024) {
       if (mounted) snack(context, 'الحد الأقصى لحجم الملف 500 ميغابايت.', error: true);
@@ -1819,6 +1871,186 @@ class _AuditPageState extends State<AuditPage> {
               ),
       ),
     ]);
+  }
+}
+
+// قسم مطوّر تطبيق خُطبة: بلاغات المستخدمين (مع الصورة المرفقة)،
+// وأسئلة التطبيق وتقييماته بمراجعة قبل النشر، وحالة الإصدار.
+// يظهر فقط لمن لديه صلاحية app_releases.manage (المطوّر ومدير الموقع والنظام).
+class DeveloperPage extends StatefulWidget {
+  const DeveloperPage({super.key});
+  @override
+  State<DeveloperPage> createState() => _DeveloperPageState();
+}
+
+class _DeveloperPageState extends State<DeveloperPage> {
+  bool loading = true;
+  String? error;
+  List<dynamic> feedback = [];
+  List<dynamic> reviews = [];
+  Map<String, dynamic> release = {};
+
+  @override
+  void initState() { super.initState(); load(); }
+
+  Future<void> load() async {
+    setState(() { loading = true; error = null; });
+    try {
+      final r = await Future.wait([
+        api.call('/admin/app-feedback'),
+        api.call('/admin/app-reviews'),
+        api.call('/admin/app-release'),
+      ]);
+      feedback = (r[0]['items'] ?? []) as List<dynamic>;
+      reviews = (r[1]['items'] ?? []) as List<dynamic>;
+      release = Map<String, dynamic>.from(r[2] as Map);
+    } catch (e) {
+      error = '$e';
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  Future<void> act(Future<dynamic> Function() fn, String ok) async {
+    try {
+      await fn();
+      if (mounted) snack(context, ok);
+      await load();
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    }
+  }
+
+  Future<void> showImage(dynamic item) async {
+    try {
+      final bytes = await api.bytes('/admin/app-feedback/${item['id']}/image');
+      if (!mounted) return;
+      await showDialog(context: context, builder: (_) => AlertDialog(
+        title: const Text('الصورة المرفقة مع البلاغ'),
+        content: InteractiveViewer(child: Image.memory(bytes)),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('إغلاق'))],
+      ));
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    }
+  }
+
+  Future<void> answerReview(dynamic item) async {
+    final ctrl = TextEditingController(text: '${item['answer'] ?? ''}');
+    final ok = await showDialog<bool>(context: context, builder: (_) => AlertDialog(
+      title: const Text('الرد على السؤال ونشره'),
+      content: TextField(controller: ctrl, maxLines: 5, decoration: dec('إجابة المطوّر')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')),
+        FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('نشر مع الإجابة')),
+      ],
+    ));
+    if (ok == true) {
+      await act(() => api.call('/admin/app-reviews/${item['id']}', method: 'PATCH',
+          body: {'status': 'approved', 'answer': ctrl.text.trim()}), 'تم نشر المشاركة مع الإجابة.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (loading) return const Center(child: CircularProgressIndicator());
+    if (error != null) {
+      return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text(error!, textAlign: TextAlign.center),
+        const SizedBox(height: 12),
+        FilledButton(onPressed: load, child: const Text('إعادة المحاولة')),
+      ]));
+    }
+    const fbLabels = {'new': 'جديدة', 'read': 'مقروءة', 'resolved': 'تم حلها', 'archived': 'مؤرشفة'};
+    const rvLabels = {'pending': 'بانتظار المراجعة', 'approved': 'منشورة', 'rejected': 'مرفوضة'};
+    return RefreshIndicator(
+      onRefresh: load,
+      child: ListView(padding: const EdgeInsets.all(16), children: [
+        Card(color: Colors.white, child: ListTile(
+          leading: const Icon(Icons.phone_android, color: kGold),
+          title: Text('إصدار التطبيق: ${release['version'] ?? '—'}'),
+          subtitle: Text(release['status'] == 'published'
+              ? 'منشور · ${release['downloads'] ?? 0} تحميل'
+              : 'غير منشور بعد — الرفع والنشر من صفحة إدارة الإصدارات في الموقع'),
+        )),
+        const SizedBox(height: 16),
+        Text('بلاغات المستخدمين (${feedback.length})',
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
+        if (feedback.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('لا توجد بلاغات.')),
+        for (final item in feedback)
+          Card(color: Colors.white, child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text('${item['category'] ?? ''}',
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
+                Chip(label: Text(fbLabels[item['status']] ?? '${item['status']}')),
+              ]),
+              Text('${item['message'] ?? ''}'),
+              const SizedBox(height: 4),
+              Text('${fmtDate(item['created_at'])}${item['has_image'] == 1 ? ' · مع صورة مرفقة' : ''}',
+                  style: const TextStyle(color: Colors.grey)),
+              Wrap(spacing: 8, children: [
+                if (item['has_image'] == 1)
+                  OutlinedButton.icon(onPressed: () => showImage(item),
+                      icon: const Icon(Icons.image), label: const Text('الصورة')),
+                if (item['status'] != 'read')
+                  TextButton(onPressed: () => act(() => api.call(
+                      '/admin/app-feedback/${item['id']}', method: 'PATCH', body: {'status': 'read'}),
+                      'عُلّمت كمقروءة.'), child: const Text('مقروءة')),
+                if (item['status'] != 'resolved')
+                  TextButton(onPressed: () => act(() => api.call(
+                      '/admin/app-feedback/${item['id']}', method: 'PATCH', body: {'status': 'resolved'}),
+                      'عُلّمت كمحلولة.'), child: const Text('تم حلها')),
+                TextButton(onPressed: () async {
+                  if (await confirm(context, 'حذف البلاغ', 'سيُحذف البلاغ وصورته نهائياً.', ok: 'حذف')) {
+                    await act(() => api.call('/admin/app-feedback/${item['id']}', method: 'DELETE'),
+                        'حُذف البلاغ.');
+                  }
+                }, child: const Text('حذف')),
+              ]),
+            ]),
+          )),
+        const SizedBox(height: 16),
+        Text('أسئلة التطبيق وتقييماته (${reviews.length})',
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
+        if (reviews.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('لا توجد مشاركات.')),
+        for (final item in reviews)
+          Card(color: Colors.white, child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text(
+                    item['kind'] == 'rating' ? 'تقييم ${item['rating'] ?? ''} من 5' : 'سؤال للمطوّر',
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
+                Chip(label: Text(rvLabels[item['status']] ?? '${item['status']}')),
+              ]),
+              Text('${item['message'] ?? ''}'),
+              if ('${item['answer'] ?? ''}'.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text('إجابة المطوّر: ${item['answer']}'),
+              ],
+              Wrap(spacing: 8, children: [
+                if (item['status'] != 'approved')
+                  FilledButton(onPressed: () => answerReview(item), child: const Text('رد ونشر')),
+                if (item['status'] == 'approved')
+                  TextButton(onPressed: () => answerReview(item), child: const Text('تعديل الإجابة')),
+                if (item['status'] != 'rejected')
+                  TextButton(onPressed: () => act(() => api.call(
+                      '/admin/app-reviews/${item['id']}', method: 'PATCH',
+                      body: {'status': 'rejected', 'answer': '${item['answer'] ?? ''}'}),
+                      'رُفضت المشاركة ولن تظهر.'), child: const Text('رفض')),
+                TextButton(onPressed: () async {
+                  if (await confirm(context, 'حذف المشاركة', 'ستُحذف نهائياً.', ok: 'حذف')) {
+                    await act(() => api.call('/admin/app-reviews/${item['id']}', method: 'DELETE'),
+                        'حُذفت المشاركة.');
+                  }
+                }, child: const Text('حذف')),
+              ]),
+            ]),
+          )),
+      ]),
+    );
   }
 }
 

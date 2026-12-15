@@ -1,16 +1,26 @@
-# dsacms_admin
+# تطبيق إدارة موقع الشيخ محمد أحمد الهادي الكرار
 
-A new Flutter project.
+تطبيق إدارة واحد لكل الحسابات، والأقسام تظهر حسب صلاحيات الحساب الفعلية
+من الخادم (الدور + المنح والسحب الفردي)، وتُحدَّث الصلاحيات من
+`/auth/me` عند كل فتح:
 
-## Getting Started
+- **الشيخ** (`questions.answer`): أسئلة الشيخ والإجابة عليها.
+- **مطوّر تطبيق خُطبة** (`app_releases.manage`): بلاغات المستخدمين مع
+  الصورة المرفقة، وأسئلة التطبيق وتقييماته (ردّ ونشر/رفض/حذف)،
+  وحالة إصدار التطبيق. رفع APK ونشره يبقى من صفحة إدارة الإصدارات
+  في الموقع.
+- **مدير المحتوى** (`content.write`): المحتوى وإضافة المواد وقائمة
+  التلاوة والمحاضرات.
+- **مدير الموقع**: ما سبق بحسب صلاحياته + التصنيفات والحذف.
+- **مدير النظام**: الكل + المستخدمون وسجل العمليات.
 
-This project is a starting point for a Flutter application.
+الخادم هو مرجع الصلاحيات؛ إخفاء قسم في التطبيق لا يغني عن فحص
+الخادم، وهو موجود في كل endpoint.
 
-A few resources to get you started if this is your first Flutter project:
+## البناء
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+GitHub Actions (`.github/workflows/build-apk.yml`) يبني APK عند كل دفع
+إلى `main`. الإصدارات مثبّتة على ما يعمل مع Flutter الحالي:
+Gradle 8.14، AGP 8.11.1، Kotlin 2.2.20، file_picker 8.3.7،
+flutter_secure_storage 9.2.4. توقيع الإصدار بمفتاح debug (تثبيت مباشر،
+لا نشر متجر).
