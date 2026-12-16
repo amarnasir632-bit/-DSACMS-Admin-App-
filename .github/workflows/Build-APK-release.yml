@@ -33,6 +33,7 @@ jobs:
           for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml; do
             if [ -f "$f" ]; then mkdir -p "/tmp/keep/$(dirname "$f")"; cp "$f" "/tmp/keep/$f"; fi
           done
+          if [ -d android/app/src/main/res ]; then mkdir -p /tmp/keep/android/app/src/main; cp -r android/app/src/main/res /tmp/keep/android/app/src/main/; fi
           flutter create --platforms=android --project-name dsacms_admin --org com.mohamedalahadi .
           cp -r /tmp/keep/. .
 
