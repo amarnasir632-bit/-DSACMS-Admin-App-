@@ -58,9 +58,36 @@ jobs:
           curl -L -o assets/fonts/Tajawal-Regular.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Regular.ttf
           curl -L -o assets/fonts/Tajawal-Bold.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Bold.ttf
 
+      # مفتاح توقيع ثابت محفوظ في كاش Actions حتى يقبل الهاتف التحديثات
+      # بدل مفتاح debug الذي يتغيّر مع كل بناء فيظهر «الحزمة غير صالحة»
+      - name: Restore signing keystore
+        uses: actions/cache@v4
+        with:
+          path: android/app/release.keystore
+          key: dsacms-release-keystore-v1
+
+      - name: Generate signing keystore if missing
+        run: |
+          if [ ! -f android/app/release.keystore ]; then
+            keytool -genkeypair -v -keystore android/app/release.keystore -alias dsacms-admin -keyalg RSA -keysize 2048 -validity 10000 -storepass dsacms-admin -keypass dsacms-admin -dname "CN=DSACMS Admin, OU=Admin, O=Mohamed Alhadi, L=Khartoum, C=SD"
+          fi
+          ls -lh android/app/release.keystore
+
       - run: flutter pub get
 
-      - run: flutter build apk --release
+      - name: Build release APK
+        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.1 --build-number=$((100 + ${{ github.run_number }}))
+
+      - name: Verify APK signature and alignment
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $BT"
+          $BT/apksigner verify --verbose --print-certs $APK
+          $BT/zipalign -c -p 4 $APK && echo "zipalign OK"
+          $BT/aapt2 dump badging $APK | sed -n '1,20p'
+          ls -lh $APK
+          sha256sum $APK
 
       - uses: actions/upload-artifact@v4
         with:
@@ -74,3 +101,4 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk dsacms-admin.apk
           gh release view admin-latest >/dev/null 2>&1 || gh release create admin-latest --title "تطبيق إدارة الشيخ محمد أحمد الهادي — APK" --notes "بناء تلقائي من GitHub Actions"
           gh release upload admin-latest dsacms-admin.apk --clobber
+          gh release edit admin-latest --notes "بناء تلقائي من GitHub Actions — إذا رفض الهاتف التثبيت فوق نسخة سابقة احذف النسخة القديمة أولًا ثم ثبّت هذه النسخة."
