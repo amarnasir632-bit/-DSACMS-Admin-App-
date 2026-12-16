@@ -470,7 +470,7 @@ class _GateState extends State<Gate> {
 
   void _onShared(List<SharedMediaFile> files) {
     final audios = files.where((f) =>
-        f.type == SharedMediaType.audio || isAudioPath(f.path)).toList();
+        isAudioPath(f.path)).toList();
     if (audios.isEmpty) return;
     final f = audios.first;
     pendingSharedAudioPath = f.path;
