@@ -39,12 +39,18 @@ jobs:
 
       - name: Generate launcher icons from assets/icon.png
         run: |
-          for spec in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
-            set -- $spec
-            mkdir -p "android/app/src/main/res/mipmap-$1"
-            convert assets/icon.png -resize "${2}x${2}" "android/app/src/main/res/mipmap-$1/ic_launcher.png"
-            cp "android/app/src/main/res/mipmap-$1/ic_launcher.png" "android/app/src/main/res/mipmap-$1/ic_launcher_round.png"
-          done
+          python3 -m pip install --quiet Pillow
+          python3 - <<'PY'
+          from PIL import Image
+          import os
+          icon = Image.open('assets/icon.png').convert('RGBA')
+          for density, size in [('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)]:
+              folder = f'android/app/src/main/res/mipmap-{density}'
+              os.makedirs(folder, exist_ok=True)
+              resized = icon.resize((size, size), Image.LANCZOS)
+              resized.save(f'{folder}/ic_launcher.png')
+              resized.save(f'{folder}/ic_launcher_round.png')
+          PY
 
       - name: Download Tajawal fonts
         run: |
