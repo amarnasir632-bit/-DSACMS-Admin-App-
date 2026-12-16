@@ -30,12 +30,21 @@ jobs:
       - name: Regenerate missing binary scaffold files
         run: |
           mkdir -p /tmp/keep
-          for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml; do
+          for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/build.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml; do
             if [ -f "$f" ]; then mkdir -p "/tmp/keep/$(dirname "$f")"; cp "$f" "/tmp/keep/$f"; fi
           done
           if [ -d android/app/src/main/res ]; then mkdir -p /tmp/keep/android/app/src/main; cp -r android/app/src/main/res /tmp/keep/android/app/src/main/; fi
           flutter create --platforms=android --project-name dsacms_admin --org com.mohamedalahadi .
           cp -r /tmp/keep/. .
+
+      - name: Generate launcher icons from assets/icon.png
+        run: |
+          for spec in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
+            set -- $spec
+            mkdir -p "android/app/src/main/res/mipmap-$1"
+            convert assets/icon.png -resize "${2}x${2}" "android/app/src/main/res/mipmap-$1/ic_launcher.png"
+            cp "android/app/src/main/res/mipmap-$1/ic_launcher.png" "android/app/src/main/res/mipmap-$1/ic_launcher_round.png"
+          done
 
       - name: Download Tajawal fonts
         run: |
@@ -44,6 +53,7 @@ jobs:
           curl -L -o assets/fonts/Tajawal-Bold.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Bold.ttf
 
       - run: flutter pub get
+
       - run: flutter build apk --release
 
       - uses: actions/upload-artifact@v4
@@ -56,5 +66,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp build/app/outputs/flutter-apk/app-release.apk dsacms-admin.apk
-          gh release view admin-latest >/dev/null 2>&1 || gh release create admin-latest --title "تطبيق إدارة الشيخ محمد أحمد الهادي — APK" --notes "بناء تلقائي من GitHub Actions. توقيع debug، تثبيت مباشر على أندرويد."
+          gh release view admin-latest >/dev/null 2>&1 || gh release create admin-latest --title "تطبيق إدارة الشيخ محمد أحمد الهادي — APK" --notes "بناء تلقائي من GitHub Actions"
           gh release upload admin-latest dsacms-admin.apk --clobber
