@@ -24,3 +24,5 @@ GitHub Actions (`.github/workflows/build-apk.yml`) يبني APK عند كل دف
 Gradle 8.14، AGP 8.11.1، Kotlin 2.2.20، file_picker 8.3.7،
 flutter_secure_storage 9.2.4. توقيع الإصدار بمفتاح debug (تثبيت مباشر،
 لا نشر متجر).
+
+بناء 2026-12-16: تشغيل GitHub Actions لبناء APK الإدارة.
