@@ -7,6 +7,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart';
+import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 const kCream = Color(0xFFF7F3E8);
 const kGold = Color(0xFFC9A24B);
@@ -98,6 +100,161 @@ final api = Api();
 const storage = FlutterSecureStorage();
 Session? session;
 
+// ملف صوتي وصل بمشاركة من تطبيق آخر (واتساب/مسجّل الصوت) وينتظر فتح شاشة الرفع.
+// يبقى محفوظاً حتى بعد تسجيل الدخول إن وصل قبل الدخول.
+String? pendingSharedAudioPath;
+String? pendingSharedAudioName;
+String? pendingSharedAudioMime;
+final sharedAudioSignal = ValueNotifier<int>(0);
+
+const audioExtensions = {'mp3','wav','ogg','oga','m4a','aac','flac','opus','wma','amr','3gp'};
+bool isAudioPath(String path) =>
+    path.contains('.') && audioExtensions.contains(path.split('.').last.toLowerCase());
+String fileBasename(String path) => path.split('/').last;
+String titleFromFilename(String name) {
+  final base = fileBasename(name).replaceAll(RegExp(r'\.[^.]+$'), '');
+  final t = base.replaceAll(RegExp(r'[_\-]+'), ' ').trim();
+  return t.isEmpty ? 'تسجيل صوتي' : t;
+}
+String driveFixUrl(String v) {
+  final m = RegExp(r'drive\.google\.com/file/d/([^/]+)').firstMatch(v);
+  if (m != null) return 'https://drive.usercontent.google.com/download?id=${m.group(1)}&export=download';
+  return v;
+}
+
+// تشغيل الصوت عند الضغط على اسمه: ورقة سفلية بمشغّل كامل (تشغيل/إيقاف/تقديم).
+Future<void> showAudioPlayer(BuildContext c, String title, String source, {bool localFile = false}) {
+  return showModalBottomSheet<void>(
+    context: c,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+    builder: (_) => AudioPlayerSheet(title: title, source: source, localFile: localFile),
+  );
+}
+
+class AudioPlayerSheet extends StatefulWidget {
+  final String title, source;
+  final bool localFile;
+  const AudioPlayerSheet({super.key, required this.title, required this.source, this.localFile = false});
+  @override
+  State<AudioPlayerSheet> createState() => _AudioPlayerSheetState();
+}
+
+class _AudioPlayerSheetState extends State<AudioPlayerSheet> {
+  final player = AudioPlayer();
+  bool loading = true;
+  String? error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      if (widget.localFile) {
+        await player.setFilePath(widget.source);
+      } else {
+        await player.setUrl(driveFixUrl(widget.source.trim()));
+      }
+      if (mounted) setState(() => loading = false);
+      await player.play();
+    } catch (_) {
+      if (mounted) setState(() {
+        loading = false;
+        error = 'تعذر تشغيل هذا الصوت. تحقق من الاتصال أو من صيغة الملف.';
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    player.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Center(child: Container(width: 44, height: 4,
+              decoration: BoxDecoration(color: kGold, borderRadius: BorderRadius.circular(4)))),
+          const SizedBox(height: 14),
+          Row(children: [
+            const CircleAvatar(backgroundColor: kCream,
+                child: Icon(Icons.audiotrack, color: kGold)),
+            const SizedBox(width: 10),
+            Expanded(child: Text(widget.title,
+                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kNavy))),
+          ]),
+          const SizedBox(height: 8),
+          if (error != null)
+            Padding(padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Text(error!, textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.red, fontSize: 15)))
+          else if (loading)
+            const Padding(padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator()))
+          else ...[
+            StreamBuilder<Duration>(
+              stream: player.positionStream,
+              builder: (c, snap) {
+                final pos = snap.data ?? Duration.zero;
+                final dur = player.duration ?? Duration.zero;
+                final maxMs = dur.inMilliseconds.toDouble();
+                final valMs = pos.inMilliseconds.toDouble().clamp(0.0, maxMs == 0 ? 1.0 : maxMs);
+                return Column(children: [
+                  Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Slider(
+                      value: valMs,
+                      max: maxMs == 0 ? 1.0 : maxMs,
+                      activeColor: kGold, inactiveColor: kNavy.withValues(alpha: 0.2),
+                      onChanged: maxMs == 0 ? null
+                          : (v) => player.seek(Duration(milliseconds: v.round())),
+                    ),
+                  ),
+                  Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                    Text(fmtDuration(pos.inSeconds), style: const TextStyle(color: kNavy)),
+                    Text(fmtDuration(dur.inSeconds), style: const TextStyle(color: kNavy)),
+                  ]),
+                ]);
+              },
+            ),
+            const SizedBox(height: 6),
+            StreamBuilder<PlayerState>(
+              stream: player.playerStateStream,
+              builder: (c, snap) {
+                final st = snap.data;
+                final done = st?.processingState == ProcessingState.completed;
+                final playing = (st?.playing ?? false) && !done;
+                return Center(child: FilledButton.icon(
+                  onPressed: () async {
+                    if (done) {
+                      await player.seek(Duration.zero);
+                      await player.play();
+                    } else if (playing) {
+                      await player.pause();
+                    } else {
+                      await player.play();
+                    }
+                  },
+                  icon: Icon(done ? Icons.replay : playing ? Icons.pause : Icons.play_arrow),
+                  label: Text(done ? 'إعادة التشغيل' : playing ? 'إيقاف مؤقت' : 'تشغيل'),
+                ));
+              },
+            ),
+          ],
+        ]),
+      ),
+    );
+  }
+}
+
 // سجل عمليات محلي داخل التطبيق (اللوحة نفسها تحفظه في localStorage فقط، لا يوجد endpoint)
 Future<void> audit(String action, String entity) async {
   final raw = await storage.read(key: 'audit') ?? '[]';
@@ -133,6 +290,9 @@ void snack(BuildContext c, String msg, {bool error = false}) {
   ScaffoldMessenger.of(c).showSnackBar(SnackBar(
     content: Text(msg),
     backgroundColor: error ? Colors.red.shade800 : kNavy,
+    behavior: SnackBarBehavior.floating,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    margin: const EdgeInsets.all(16),
   ));
 }
 
@@ -151,13 +311,57 @@ Future<bool> confirm(BuildContext c, String title, String body, {String ok = 'ت
       false;
 }
 
-InputDecoration dec(String label, {String? hint}) => InputDecoration(
+InputDecoration dec(String label, {String? hint, IconData? icon}) => InputDecoration(
       labelText: label,
       hintText: hint,
-      border: const OutlineInputBorder(),
+      counterText: '',
+      prefixIcon: icon == null ? null : Icon(icon, color: kGold),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+      enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: kNavy.withValues(alpha: 0.25))),
+      focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: kGold, width: 2)),
       filled: true,
       fillColor: Colors.white,
     );
+
+// مكوّنات موحّدة لكل الشاشات (Ctrl-UX: نظام تصميم واحد)
+Widget sectionTitle(String text, {int? count}) => Padding(
+      padding: const EdgeInsets.only(top: 20, bottom: 10),
+      child: Row(children: [
+        Container(width: 4, height: 22, color: kGold),
+        const SizedBox(width: 8),
+        Expanded(child: Text(text,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy))),
+        if (count != null)
+          Chip(label: Text('$count'), visualDensity: VisualDensity.compact),
+      ]),
+    );
+
+Widget emptyState(IconData icon, String text) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, size: 56, color: kGold),
+        const SizedBox(height: 12),
+        Text(text, textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 16, color: kNavy.withValues(alpha: 0.7))),
+      ]),
+    );
+
+Widget statusChip(String status) {
+  final (label, bg, fg) = switch (status) {
+    'published' => ('منشور', kNavy, Colors.white),
+    'draft' => ('مسودة', kGold.withValues(alpha: 0.25), kNavy),
+    _ => ('مؤرشف', Colors.grey.shade300, Colors.black87),
+  };
+  return Chip(
+    label: Text(label, style: TextStyle(color: fg, fontWeight: FontWeight.bold)),
+    backgroundColor: bg, side: BorderSide.none,
+    visualDensity: VisualDensity.compact,
+  );
+}
 
 void main() => runApp(const App());
 
@@ -172,10 +376,59 @@ class App extends StatelessWidget {
         fontFamily: 'Tajawal',
         scaffoldBackgroundColor: kCream,
         colorScheme: ColorScheme.fromSeed(seedColor: kNavy, primary: kNavy, secondary: kGold),
-        appBarTheme: const AppBarTheme(backgroundColor: kNavy, foregroundColor: Colors.white),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(backgroundColor: kNavy, foregroundColor: Colors.white),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: kNavy, foregroundColor: Colors.white, elevation: 0,
+          titleTextStyle: TextStyle(fontFamily: 'Tajawal', fontSize: 20,
+              fontWeight: FontWeight.bold, color: Colors.white),
+          shape: Border(bottom: BorderSide(color: kGold, width: 2)),
         ),
+        cardTheme: CardThemeData(
+          color: Colors.white, elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: kNavy.withValues(alpha: 0.08)),
+          ),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            backgroundColor: kNavy, foregroundColor: Colors.white,
+            minimumSize: const Size(0, 52),
+            textStyle: const TextStyle(fontFamily: 'Tajawal', fontSize: 16, fontWeight: FontWeight.bold),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: kNavy,
+            side: BorderSide(color: kNavy.withValues(alpha: 0.4)),
+            minimumSize: const Size(0, 52),
+            textStyle: const TextStyle(fontFamily: 'Tajawal', fontSize: 16),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: TextButton.styleFrom(
+            foregroundColor: kNavy, minimumSize: const Size(0, 48),
+            textStyle: const TextStyle(fontFamily: 'Tajawal', fontSize: 15),
+          ),
+        ),
+        chipTheme: ChipThemeData(
+          backgroundColor: Colors.white,
+          selectedColor: kNavy,
+          labelStyle: const TextStyle(fontFamily: 'Tajawal'),
+          side: BorderSide(color: kNavy.withValues(alpha: 0.25)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        ),
+        navigationBarTheme: NavigationBarThemeData(
+          backgroundColor: Colors.white,
+          indicatorColor: kGold.withValues(alpha: 0.35),
+          labelTextStyle: WidgetStateProperty.all(
+              const TextStyle(fontFamily: 'Tajawal', fontSize: 12, fontWeight: FontWeight.bold)),
+        ),
+        dialogTheme: DialogThemeData(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        ),
+        progressIndicatorTheme: const ProgressIndicatorThemeData(color: kGold),
       ),
       builder: (c, child) => Directionality(textDirection: TextDirection.rtl, child: child!),
       home: const Gate(),
@@ -191,10 +444,43 @@ class Gate extends StatefulWidget {
 
 class _GateState extends State<Gate> {
   bool loading = true;
+  StreamSubscription<List<SharedMediaFile>>? _shareSub;
   @override
   void initState() {
     super.initState();
     _restore();
+    _initSharing();
+  }
+
+  @override
+  void dispose() {
+    _shareSub?.cancel();
+    super.dispose();
+  }
+
+  // استقبال صوت مُشارك من واتساب/مسجّل الصوت: يُحفظ ويُفتح في شاشة الرفع مباشرة.
+  void _initSharing() {
+    try {
+      _shareSub = ReceiveSharingIntent.instance.getMediaStream().listen(
+          _onShared, onError: (_) {});
+      ReceiveSharingIntent.instance.getInitialMedia()
+          .then(_onShared).catchError((_) {});
+    } catch (_) { /* منصة لا تدعم المشاركة: نتجاهل */ }
+  }
+
+  void _onShared(List<SharedMediaFile> files) {
+    final audios = files.where((f) =>
+        f.type == SharedMediaType.audio || isAudioPath(f.path)).toList();
+    if (audios.isEmpty) return;
+    final f = audios.first;
+    pendingSharedAudioPath = f.path;
+    pendingSharedAudioName = fileBasename(f.path);
+    pendingSharedAudioMime = f.mimeType;
+    sharedAudioSignal.value++;
+    ReceiveSharingIntent.instance.reset();
+    if (mounted && session == null) {
+      snack(context, 'وصل ملف صوتي. سجّل الدخول وسيُفتح للرفع مباشرة.');
+    }
   }
 
   Future<void> _restore() async {
@@ -234,7 +520,15 @@ class _GateState extends State<Gate> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) {
+      return const Scaffold(body: Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.menu_book, size: 64, color: kNavy),
+        SizedBox(height: 16),
+        CircularProgressIndicator(),
+        SizedBox(height: 12),
+        Text('جارٍ التحميل…', style: TextStyle(fontSize: 16, color: kNavy)),
+      ])));
+    }
     if (session == null) {
       return LoginPage(onDone: () => setState(() {}));
     }
@@ -291,42 +585,83 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Center(
+      body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            const Icon(Icons.menu_book, size: 72, color: kNavy),
-            const SizedBox(height: 8),
-            const Text('إدارة موقع الشيخ محمد أحمد الهادي الكرار',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: kNavy)),
-            const SizedBox(height: 24),
-            TextField(controller: user, decoration: dec('اسم المستخدم أو البريد الإلكتروني')),
-            const SizedBox(height: 12),
-            TextField(
-              controller: pass, obscureText: !show,
-              decoration: dec('كلمة المرور').copyWith(
-                suffixIcon: IconButton(
-                  icon: Icon(show ? Icons.visibility_off : Icons.visibility),
-                  onPressed: () => setState(() => show = !show),
+          child: Column(children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(24, 48, 24, 32),
+              decoration: const BoxDecoration(
+                color: kNavy,
+                border: Border(bottom: BorderSide(color: kGold, width: 3)),
+              ),
+              child: const Column(children: [
+                CircleAvatar(
+                  radius: 40, backgroundColor: kGold,
+                  child: Icon(Icons.menu_book, size: 44, color: kNavy),
+                ),
+                SizedBox(height: 16),
+                Text('إدارة موقع الشيخ محمد أحمد الهادي الكرار',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold, color: Colors.white)),
+                SizedBox(height: 6),
+                Text('لوحة إدارة الموقع', style: TextStyle(fontSize: 15, color: kGold)),
+              ]),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    TextField(
+                      controller: user,
+                      textInputAction: TextInputAction.next,
+                      decoration: dec('اسم المستخدم أو البريد الإلكتروني', icon: Icons.person),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: pass, obscureText: !show,
+                      decoration: dec('كلمة المرور', icon: Icons.lock).copyWith(
+                        suffixIcon: IconButton(
+                          icon: Icon(show ? Icons.visibility_off : Icons.visibility),
+                          tooltip: show ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور',
+                          onPressed: () => setState(() => show = !show),
+                        ),
+                      ),
+                      onSubmitted: (_) => login(),
+                    ),
+                    if (err != null) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Row(children: [
+                          Icon(Icons.error_outline, color: Colors.red.shade800),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text(err!,
+                              style: TextStyle(color: Colors.red.shade900, fontSize: 15))),
+                        ]),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    FilledButton(
+                      onPressed: busy ? null : login,
+                      child: busy
+                          ? const SizedBox(height: 22, width: 22,
+                              child: CircularProgressIndicator(color: Colors.white))
+                          : const Text('تسجيل الدخول'),
+                    ),
+                  ]),
                 ),
               ),
-              onSubmitted: (_) => login(),
             ),
-            if (err != null) ...[
-              const SizedBox(height: 12),
-              Text(err!, style: const TextStyle(color: Colors.red)),
-            ],
-            const SizedBox(height: 20),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: busy ? null : login,
-                child: busy
-                    ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(color: Colors.white))
-                    : const Text('تسجيل الدخول'),
-              ),
-            ),
+            const Text('mohamedalahadi.com',
+                style: TextStyle(color: Colors.grey, fontSize: 13)),
           ]),
         ),
       ),
@@ -432,9 +767,13 @@ class _HomePageState extends State<HomePage> {
         ('حسابي', Icons.account_circle),
       ];
 
+  bool _openingShared = false;
+
   @override
   void initState() {
     super.initState();
+    sharedAudioSignal.addListener(_consumeSharedAudio);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _consumeSharedAudio());
     api.onUnauthorized = () {
       if (mounted && session != null) {
         snack(context, 'انتهت الجلسة. سجّل الدخول مجدداً.', error: true);
@@ -442,6 +781,38 @@ class _HomePageState extends State<HomePage> {
       }
     };
     refresh();
+  }
+
+  @override
+  void dispose() {
+    sharedAudioSignal.removeListener(_consumeSharedAudio);
+    super.dispose();
+  }
+
+  // فتح شاشة إضافة مادة بالملف المُشارك، والرفع يبدأ تلقائياً داخلها.
+  void _consumeSharedAudio() {
+    if (!mounted || _openingShared || loading) return;
+    final path = pendingSharedAudioPath;
+    if (path == null) return;
+    if (!session!.can('content.write')) {
+      pendingSharedAudioPath = null;
+      snack(context, 'وصل ملف صوتي، لكن حسابك لا يملك صلاحية إضافة مواد.', error: true);
+      return;
+    }
+    final name = pendingSharedAudioName;
+    final mime = pendingSharedAudioMime;
+    pendingSharedAudioPath = null;
+    pendingSharedAudioName = null;
+    pendingSharedAudioMime = null;
+    _openingShared = true;
+    Navigator.push(context, MaterialPageRoute(
+      builder: (ctx) => Scaffold(
+        appBar: AppBar(title: const Text('رفع صوت مُشارك')),
+        body: MaterialEditor(categories: categories, refresh: refresh,
+            sharedPath: path, sharedName: name, sharedMime: mime,
+            done: () { if (mounted) Navigator.pop(ctx); }),
+      ),
+    )).whenComplete(() => _openingShared = false);
   }
 
   Future<void> refresh() async {
@@ -460,6 +831,7 @@ class _HomePageState extends State<HomePage> {
       if (e is ApiError && e.status == 401) await logout();
     } finally {
       if (mounted) setState(() => loading = false);
+      _consumeSharedAudio();
     }
   }
 
@@ -508,52 +880,93 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final t = tabs;
     if (index >= t.length) index = 0;
+    // التنقل السفلي: الأقسام كلها إن كانت قليلة، وإلا أول ثلاثة + «المزيد» يفتح الدرج.
+    // (قبلاً كان يُظهر أربعة فقط ويُبرز الرابع خطأً عند فتح قسم بعده.)
+    final shown = t.length <= 5 ? t.length : 3;
+    final hasMore = t.length > 5;
     return Scaffold(
       appBar: AppBar(
         title: Text(t[index].$1),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: refresh, tooltip: 'تحديث'),
-          IconButton(icon: const Icon(Icons.logout), onPressed: logout, tooltip: 'تسجيل الخروج'),
         ],
       ),
       drawer: Drawer(
-        child: ListView(children: [
-          DrawerHeader(
-            decoration: const BoxDecoration(color: kNavy),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const Icon(Icons.menu_book, color: kGold, size: 40),
-              const SizedBox(height: 8),
-              Text(session!.name, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-              Text(roleLabels[session!.role] ?? session!.role,
-                  style: const TextStyle(color: kGold)),
-            ]),
-          ),
-          for (var i = 0; i < t.length; i++)
-            ListTile(
-              leading: Icon(t[i].$2, color: i == index ? kGold : kNavy),
-              title: Text(t[i].$1),
-              selected: i == index,
-              onTap: () { setState(() => index = i); Navigator.pop(context); },
+        child: SafeArea(
+          child: ListView(children: [
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: const BoxDecoration(
+                color: kNavy,
+                border: Border(bottom: BorderSide(color: kGold, width: 3)),
+              ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const CircleAvatar(
+                  radius: 28, backgroundColor: kGold,
+                  child: Icon(Icons.menu_book, color: kNavy, size: 30),
+                ),
+                const SizedBox(height: 12),
+                Text(session!.name,
+                    style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+                Text(roleLabels[session!.role] ?? session!.role,
+                    style: const TextStyle(color: kGold, fontSize: 14)),
+              ]),
             ),
-        ]),
+            const SizedBox(height: 8),
+            for (var i = 0; i < t.length; i++)
+              ListTile(
+                leading: Icon(t[i].$2, color: i == index ? kGold : kNavy),
+                title: Text(t[i].$1,
+                    style: TextStyle(fontWeight: i == index ? FontWeight.bold : FontWeight.normal)),
+                selected: i == index,
+                selectedTileColor: kGold.withValues(alpha: 0.15),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                onTap: () { setState(() => index = i); Navigator.pop(context); },
+              ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.logout, color: Colors.red),
+              title: const Text('تسجيل الخروج'),
+              onTap: () { Navigator.pop(context); logout(); },
+            ),
+          ]),
+        ),
       ),
       body: loading
-          ? const Center(child: CircularProgressIndicator())
+          ? const Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 12),
+              Text('جارٍ التحميل…', style: TextStyle(fontSize: 16, color: kNavy)),
+            ]))
           : error != null
-              ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Text(error!, textAlign: TextAlign.center),
-                  const SizedBox(height: 12),
-                  FilledButton(onPressed: refresh, child: const Text('إعادة المحاولة')),
-                ]))
+              ? Center(child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.cloud_off, size: 56, color: kGold),
+                    const SizedBox(height: 12),
+                    Text(error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(onPressed: refresh,
+                        icon: const Icon(Icons.refresh), label: const Text('إعادة المحاولة')),
+                  ]),
+                ))
               : page(t[index].$1),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: index < 4 ? index : 3,
-        onDestinationSelected: (i) => setState(() => index = i),
+      bottomNavigationBar: Builder(builder: (ctx) => NavigationBar(
+        selectedIndex: index < shown ? index : shown,
+        onDestinationSelected: (i) {
+          if (hasMore && i == shown) {
+            Scaffold.of(ctx).openDrawer();
+          } else {
+            setState(() => index = i);
+          }
+        },
         destinations: [
-          for (var i = 0; i < 4 && i < t.length; i++)
+          for (var i = 0; i < shown; i++)
             NavigationDestination(icon: Icon(t[i].$2), label: t[i].$1),
+          if (hasMore)
+            const NavigationDestination(icon: Icon(Icons.more_horiz), label: 'المزيد'),
         ],
-      ),
+      )),
     );
   }
 }
@@ -568,56 +981,124 @@ class Overview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     int count(bool Function(dynamic) f) => materials.where(f).length;
-    final cards = <(String, int, IconData)>[
+    final published = count((m) => m['status'] == 'published');
+    final drafts = count((m) => m['status'] == 'draft');
+    final archived = count((m) => m['status'] == 'archived');
+    final withAudio = count((m) => '${m['audio_url'] ?? ''}'.isNotEmpty);
+    // الزر الأساسي الواحد حسب مهمة الدور الرئيسية
+    final (primaryLabel, primaryIcon, primaryTarget) =
+        session!.can('questions.answer')
+            ? ('الإجابة عن أسئلة الزوار', Icons.question_answer, 'الأسئلة')
+            : session!.can('content.write')
+                ? ('إضافة مادة جديدة', Icons.add, 'إضافة مادة')
+                : session!.isDeveloper
+                    ? ('بلاغات تطبيق خُطبة وأسئلته', Icons.phone_android, 'تطبيق خُطبة')
+                    : ('إدارة المحتوى', Icons.library_books, 'المحتوى');
+    final stats = <(String, int, IconData)>[
       ('إجمالي المواد', materials.length, Icons.library_books),
-      ('منشورة', count((m) => m['status'] == 'published'), Icons.publish),
-      ('مسودات', count((m) => m['status'] == 'draft'), Icons.edit_note),
-      ('مؤرشفة', count((m) => m['status'] == 'archived'), Icons.archive),
-      ('بملفات صوتية', count((m) => '${m['audio_url'] ?? ''}'.isNotEmpty), Icons.audiotrack),
-      ('التصنيفات', categories.length, Icons.folder),
-      if (isAdmin) ('المستخدمون', users.length, Icons.people),
+      ('منشورة', published, Icons.publish),
+      ('مسودات', drafts, Icons.edit_note),
+      isAdmin
+          ? ('المستخدمون', users.length, Icons.people)
+          : ('التصنيفات', categories.length, Icons.folder),
     ];
     final recent = [...materials]
       ..sort((a, b) => '${b['published_at'] ?? b['created_at'] ?? ''}'
           .compareTo('${a['published_at'] ?? a['created_at'] ?? ''}'));
     final recent5 = recent.take(5).toList();
     return ListView(padding: const EdgeInsets.all(16), children: [
+      // بطاقة الترحيب + الزر الأساسي
+      Container(
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: kNavy,
+          borderRadius: BorderRadius.circular(16),
+          border: const Border(bottom: BorderSide(color: kGold, width: 3)),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text('السلام عليكم، ${session!.name}',
+              style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          Text(roleLabels[session!.role] ?? session!.role,
+              style: const TextStyle(color: kGold, fontSize: 14)),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: () => go(primaryTarget),
+            icon: Icon(primaryIcon, color: kNavy),
+            label: Text(primaryLabel, style: const TextStyle(color: kNavy)),
+            style: FilledButton.styleFrom(backgroundColor: kGold),
+          ),
+        ]),
+      ),
+      sectionTitle('أرقام سريعة'),
       GridView.count(
         crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-        mainAxisSpacing: 12, crossAxisSpacing: 12, childAspectRatio: 1.5,
+        mainAxisSpacing: 12, crossAxisSpacing: 12, childAspectRatio: 1.6,
         children: [
-          for (final c in cards)
+          for (final c in stats)
             Card(
-              color: Colors.white,
+              margin: EdgeInsets.zero,
               child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                Icon(c.$3, color: kGold, size: 28),
-                Text('${c.$2}', style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold, color: kNavy)),
-                Text(c.$1),
+                Icon(c.$3, color: kGold, size: 26),
+                const SizedBox(height: 4),
+                Text('${c.$2}',
+                    style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold, color: kNavy)),
+                Text(c.$1, style: const TextStyle(fontSize: 14)),
               ]),
             ),
         ],
       ),
-      const SizedBox(height: 16),
+      const SizedBox(height: 12),
       Wrap(spacing: 8, runSpacing: 8, children: [
-        if (session!.can('content.write'))
-          FilledButton.icon(onPressed: () => go('إضافة مادة'), icon: const Icon(Icons.add), label: const Text('إضافة مادة')),
-        if (session!.can('content.write') || session!.can('content.publish'))
-          OutlinedButton.icon(onPressed: () => go('المحتوى'), icon: const Icon(Icons.search), label: const Text('إدارة المحتوى')),
-        if (session!.can('categories.write'))
-          OutlinedButton.icon(onPressed: () => go('التصنيفات'), icon: const Icon(Icons.folder), label: const Text('التصنيفات')),
-        if (session!.can('questions.answer') || session!.can('questions.moderate'))
-          FilledButton.icon(onPressed: () => go('الأسئلة'), icon: const Icon(Icons.question_answer), label: const Text('أسئلة الشيخ')),
-        if (session!.isDeveloper)
-          FilledButton.icon(onPressed: () => go('تطبيق خُطبة'), icon: const Icon(Icons.phone_android), label: const Text('بلاغات التطبيق وأسئلته')),
+        Chip(label: Text('مؤرشفة: $archived')),
+        Chip(label: Text('بملفات صوتية: $withAudio')),
+        Chip(label: Text('التصنيفات: ${categories.length}')),
+        if (isAdmin) Chip(label: Text('المستخدمون: ${users.length}')),
       ]),
-      const SizedBox(height: 20),
-      const Text('أحدث المواد', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
-      for (final m in recent5)
-        ListTile(
-          leading: const Icon(Icons.audiotrack, color: kGold),
-          title: Text('${m['title'] ?? 'بدون عنوان'}', maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text('${m['category_name'] ?? ''} · ${fmtDate(m['published_at'] ?? m['created_at'])}'),
-        ),
+      sectionTitle('إجراءات سريعة'),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        if (session!.can('content.write') || session!.can('content.publish'))
+          OutlinedButton.icon(onPressed: () => go('المحتوى'),
+              icon: const Icon(Icons.search), label: const Text('إدارة المحتوى')),
+        if (session!.can('categories.write'))
+          OutlinedButton.icon(onPressed: () => go('التصنيفات'),
+              icon: const Icon(Icons.folder), label: const Text('التصنيفات')),
+        if (session!.can('questions.moderate') && !session!.can('questions.answer'))
+          OutlinedButton.icon(onPressed: () => go('الأسئلة'),
+              icon: const Icon(Icons.question_answer), label: const Text('أسئلة الشيخ')),
+        if (session!.isDeveloper && session!.can('content.write'))
+          OutlinedButton.icon(onPressed: () => go('تطبيق خُطبة'),
+              icon: const Icon(Icons.phone_android), label: const Text('تطبيق خُطبة')),
+      ]),
+      sectionTitle('أحدث المواد'),
+      Card(
+        margin: EdgeInsets.zero,
+        child: recent5.isEmpty
+            ? emptyState(Icons.library_books, 'لا توجد مواد بعد.')
+            : Column(children: [
+                for (var i = 0; i < recent5.length; i++) ...[
+                  ListTile(
+                    onTap: '${recent5[i]['audio_url'] ?? ''}'.isEmpty ? null
+                        : () => showAudioPlayer(context,
+                            '${recent5[i]['title'] ?? 'بدون عنوان'}',
+                            '${recent5[i]['audio_url']}'),
+                    leading: CircleAvatar(
+                      backgroundColor: kCream,
+                      child: Icon(
+                          '${recent5[i]['audio_url'] ?? ''}'.isEmpty
+                              ? Icons.audiotrack : Icons.play_arrow,
+                          color: kGold),
+                    ),
+                    title: Text('${recent5[i]['title'] ?? 'بدون عنوان'}',
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(
+                        '${recent5[i]['category_name'] ?? ''} · ${fmtDate(recent5[i]['published_at'] ?? recent5[i]['created_at'])}'),
+                    trailing: statusChip('${recent5[i]['status']}'),
+                  ),
+                  if (i < recent5.length - 1) const Divider(height: 1, indent: 72),
+                ],
+              ]),
+      ),
     ]);
   }
 }
@@ -675,7 +1156,7 @@ class _ContentListState extends State<ContentList> {
       Padding(
         padding: const EdgeInsets.all(12),
         child: TextField(
-          decoration: dec('بحث بالعنوان أو المؤلف أو التصنيف').copyWith(prefixIcon: const Icon(Icons.search)),
+          decoration: dec('بحث بالعنوان أو المؤلف أو التصنيف', icon: Icons.search),
           onChanged: (v) => setState(() => q = v),
         ),
       ),
@@ -692,24 +1173,45 @@ class _ContentListState extends State<ContentList> {
                 onSelected: (_) => setState(() => statusFilter = value),
               ),
             ),
-          Text('${list.length} مادة'),
+          Chip(label: Text('${list.length} مادة'), visualDensity: VisualDensity.compact),
         ]),
       ),
       const SizedBox(height: 8),
       Expanded(
         child: list.isEmpty
-            ? const Center(child: Text('لا توجد مواد مطابقة.'))
+            ? Center(child: emptyState(Icons.search_off, 'لا توجد مواد مطابقة. جرّب كلمة بحث أخرى أو غيّر المرشّح.'))
             : ListView.builder(
                 itemCount: list.length,
                 itemBuilder: (_, i) {
                   final m = list[i];
                   return Card(
                     margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                    color: Colors.white,
                     child: ListTile(
-                      title: Text('${m['title'] ?? 'بدون عنوان'}'),
-                      subtitle: Text('${m['category_name'] ?? '—'} · ${statusLabel('${m['status']}')} · '
-                          '${fmtDuration(m['duration_seconds'] ?? m['duration'])} · ${fmtDate(m['published_at'] ?? m['created_at'])}'),
+                      onTap: () {
+                        final url = '${m['audio_url'] ?? ''}';
+                        if (url.isEmpty) {
+                          snack(context, 'لا يوجد ملف صوتي لهذه المادة.', error: true);
+                        } else {
+                          showAudioPlayer(context, '${m['title'] ?? 'بدون عنوان'}', url);
+                        }
+                      },
+                      leading: CircleAvatar(
+                        backgroundColor: kCream,
+                        child: Icon(
+                            '${m['audio_url'] ?? ''}'.isEmpty
+                                ? Icons.audiotrack : Icons.play_arrow,
+                            color: kGold),
+                      ),
+                      title: Text('${m['title'] ?? 'بدون عنوان'}',
+                          maxLines: 2, overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy)),
+                      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        const SizedBox(height: 4),
+                        Text('${m['category_name'] ?? '—'} · '
+                            '${fmtDuration(m['duration_seconds'] ?? m['duration'])} · ${fmtDate(m['published_at'] ?? m['created_at'])}'),
+                        const SizedBox(height: 6),
+                        statusChip('${m['status']}'),
+                      ]),
                       trailing: PopupMenuButton<String>(
                         onSelected: (a) async {
                           if (a == 'edit') {
@@ -728,10 +1230,14 @@ class _ContentListState extends State<ContentList> {
                           }
                         },
                         itemBuilder: (_) => [
-                          const PopupMenuItem(value: 'edit', child: Text('تعديل')),
+                          const PopupMenuItem(value: 'edit',
+                              child: ListTile(leading: Icon(Icons.edit, color: kNavy), title: Text('تعديل'))),
                           PopupMenuItem(value: 'status',
-                              child: Text(m['status'] == 'published' ? 'أرشفة' : 'نشر')),
-                          const PopupMenuItem(value: 'delete', child: Text('حذف')),
+                              child: ListTile(
+                                leading: Icon(m['status'] == 'published' ? Icons.archive : Icons.publish, color: kNavy),
+                                title: Text(m['status'] == 'published' ? 'أرشفة' : 'نشر'))),
+                          const PopupMenuItem(value: 'delete',
+                              child: ListTile(leading: Icon(Icons.delete, color: Colors.red), title: Text('حذف'))),
                         ],
                       ),
                     ),
@@ -748,8 +1254,11 @@ class MaterialEditor extends StatefulWidget {
   final Future<void> Function() refresh;
   final dynamic existing;
   final VoidCallback done;
+  // ملف صوتي وصل بمشاركة من تطبيق آخر: يُرفع تلقائياً عند فتح الشاشة.
+  final String? sharedPath, sharedName, sharedMime;
   const MaterialEditor({super.key, required this.categories, required this.refresh,
-      this.existing, required this.done});
+      this.existing, required this.done,
+      this.sharedPath, this.sharedName, this.sharedMime});
   @override
   State<MaterialEditor> createState() => _MaterialEditorState();
 }
@@ -813,13 +1322,21 @@ class _MaterialEditorState extends State<MaterialEditor> {
         categoryId = null;
       }
     }
+    if (widget.sharedPath != null) {
+      if (title.text.trim().isEmpty) {
+        title.text = titleFromFilename(widget.sharedName ?? widget.sharedPath!);
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          uploadFile(File(widget.sharedPath!),
+              widget.sharedName ?? fileBasename(widget.sharedPath!), false,
+              mimeType: widget.sharedMime);
+        }
+      });
+    }
   }
 
-  String driveFix(String v) {
-    final m = RegExp(r'drive\.google\.com/file/d/([^/]+)').firstMatch(v);
-    if (m != null) return 'https://drive.usercontent.google.com/download?id=${m.group(1)}&export=download';
-    return v;
-  }
+  String driveFix(String v) => driveFixUrl(v);
 
   Future<void> pickAndUpload(bool isPdf) async {
     final picked = await FilePicker.platform.pickFiles(
@@ -827,8 +1344,19 @@ class _MaterialEditorState extends State<MaterialEditor> {
       allowedExtensions: isPdf ? ['pdf'] : null,
     );
     if (picked == null || picked.files.isEmpty || picked.files.single.path == null) return;
-    final f = File(picked.files.single.path!);
-    final name = picked.files.single.name;
+    await uploadFile(File(picked.files.single.path!), picked.files.single.name, isPdf);
+  }
+
+  Future<void> uploadFile(File f, String rawName, bool isPdf, {String? mimeType}) async {
+    var name = rawName;
+    // ملفات المشاركة قد تصل بلا امتداد: نضيفه من نوعها حتى يقبلها التخزين.
+    if (!name.contains('.') && mimeType != null && mimeType.contains('/')) {
+      name = '$name.${mimeType.split('/').last.split(';').first}';
+    }
+    if (!await f.exists()) {
+      if (mounted) snack(context, 'تعذر العثور على الملف. شاركه من جديد.', error: true);
+      return;
+    }
     final size = await f.length();
     if (size > 500 * 1024 * 1024) {
       if (mounted) snack(context, 'الحد الأقصى لحجم الملف 500 ميغابايت.', error: true);
@@ -837,8 +1365,21 @@ class _MaterialEditorState extends State<MaterialEditor> {
     final ext = name.split('.').last.toLowerCase();
     const audioTypes = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg',
       'oga': 'audio/ogg', 'm4a': 'audio/mp4', 'aac': 'audio/aac', 'flac': 'audio/flac',
-      'opus': 'audio/opus', 'wma': 'audio/x-ms-wma'};
-    final contentType = isPdf ? 'application/pdf' : (audioTypes[ext] ?? 'audio/mpeg');
+      'opus': 'audio/opus', 'wma': 'audio/x-ms-wma', 'amr': 'audio/amr', '3gp': 'audio/3gpp'};
+    final contentType = isPdf
+        ? 'application/pdf'
+        : (mimeType != null && mimeType.startsWith('audio/')
+            ? mimeType.split(';').first
+            : (audioTypes[ext] ?? 'audio/mpeg'));
+    // تعبئة المدة تلقائياً من الملف نفسه إن كانت فارغة.
+    if (!isPdf && duration.text.trim().isEmpty) {
+      try {
+        final probe = AudioPlayer();
+        final d = await probe.setFilePath(f.path);
+        if (d != null && d.inSeconds > 0) duration.text = '${d.inSeconds}';
+        await probe.dispose();
+      } catch (_) {}
+    }
     setState(() { busy = true; uploadProgress = 0; uploadMsg = 'جارٍ تجهيز الرفع إلى Cloudflare R2…'; });
     try {
       final prepared = await api.call('/media-upload', method: 'POST', body: {
@@ -964,7 +1505,38 @@ class _MaterialEditorState extends State<MaterialEditor> {
   }
 
   Widget stepFiles() => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (widget.sharedPath != null) ...[
+          Card(
+            margin: EdgeInsets.zero, color: kCream,
+            child: ListTile(
+              leading: const CircleAvatar(backgroundColor: Colors.white,
+                  child: Icon(Icons.play_arrow, color: kGold)),
+              title: Text(widget.sharedName ?? 'ملف صوتي مُشارك',
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: const Text('اضغط للتشغيل — والرفع إلى الموقع يبدأ تلقائياً'),
+              onTap: () => showAudioPlayer(context,
+                  widget.sharedName ?? 'ملف صوتي مُشارك', widget.sharedPath!,
+                  localFile: true),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         TextField(controller: audioUrl, decoration: dec('رابط الملف الصوتي', hint: 'https://media.mohamedalahadi.com/...mp3')),
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: audioUrl,
+          builder: (c, v, _) => v.text.trim().isEmpty
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: OutlinedButton.icon(
+                    onPressed: () => showAudioPlayer(context,
+                        title.text.trim().isEmpty ? 'معاينة الصوت' : title.text.trim(),
+                        v.text.trim()),
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text('تشغيل الصوت للمعاينة'),
+                  ),
+                ),
+        ),
         const SizedBox(height: 8),
         OutlinedButton.icon(
           onPressed: busy ? null : () => pickAndUpload(false),
@@ -984,7 +1556,8 @@ class _MaterialEditorState extends State<MaterialEditor> {
         ),
         if (uploadProgress != null) ...[
           const SizedBox(height: 12),
-          LinearProgressIndicator(value: uploadProgress, color: kGold),
+          LinearProgressIndicator(value: uploadProgress, color: kGold, minHeight: 8,
+              borderRadius: BorderRadius.circular(8)),
         ],
         if (uploadMsg != null) ...[
           const SizedBox(height: 8),
@@ -1113,14 +1686,18 @@ class _MaterialEditorState extends State<MaterialEditor> {
       controlsBuilder: (c, details) => Padding(
         padding: const EdgeInsets.only(top: 16),
         child: Row(children: [
-          if (step < 2)
-            FilledButton(onPressed: () => setState(() => step++), child: const Text('التالي'))
-          else
-            FilledButton(onPressed: busy ? null : save,
-                child: Text(widget.existing != null ? 'حفظ التعديلات' : 'حفظ المادة')),
-          const SizedBox(width: 10),
-          if (step > 0)
+          Expanded(
+            child: step < 2
+                ? FilledButton.icon(onPressed: () => setState(() => step++),
+                    icon: const Icon(Icons.arrow_back), label: const Text('التالي'))
+                : FilledButton.icon(onPressed: busy ? null : save,
+                    icon: const Icon(Icons.save),
+                    label: Text(widget.existing != null ? 'حفظ التعديلات' : 'حفظ المادة')),
+          ),
+          if (step > 0) ...[
+            const SizedBox(width: 10),
             OutlinedButton(onPressed: () => setState(() => step--), child: const Text('السابق')),
+          ],
         ]),
       ),
       steps: [
@@ -1203,24 +1780,37 @@ class _CategoriesPageState extends State<CategoriesPage> {
     return Column(children: [
       Padding(
         padding: const EdgeInsets.all(12),
-        child: Row(children: [
-          Expanded(child: TextField(controller: name, maxLength: 50,
-              decoration: dec('اسم التصنيف الجديد'))),
-          const SizedBox(width: 8),
-          FilledButton(onPressed: add, child: const Text('إضافة')),
-        ]),
+        child: Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(children: [
+              Expanded(child: TextField(controller: name, maxLength: 50,
+                  decoration: dec('اسم التصنيف الجديد', icon: Icons.folder),
+                  onSubmitted: (_) => add())),
+              const SizedBox(width: 8),
+              FilledButton.icon(onPressed: add, icon: const Icon(Icons.add),
+                  label: const Text('إضافة')),
+            ]),
+          ),
+        ),
       ),
-      Expanded(child: ListView.builder(
+      Expanded(child: widget.categories.isEmpty
+          ? Center(child: emptyState(Icons.folder_open, 'لا توجد تصنيفات بعد. أضف أول تصنيف من الأعلى.'))
+          : ListView.builder(
         itemCount: widget.categories.length,
         itemBuilder: (_, i) {
           final c = widget.categories[i];
           final n = countOf(c);
           return Card(
             margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            color: Colors.white,
             child: ListTile(
-              leading: const Icon(Icons.folder, color: kGold),
-              title: Text('${c['name']}'),
+              leading: const CircleAvatar(
+                backgroundColor: kCream,
+                child: Icon(Icons.folder, color: kGold),
+              ),
+              title: Text('${c['name']}',
+                  style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy)),
               subtitle: Text('$n مادة'),
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                 IconButton(icon: const Icon(Icons.edit), tooltip: 'تعديل الاسم', onPressed: () => rename(c)),
@@ -1233,7 +1823,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
             ),
           );
         },
-      )),
+          )),
     ]);
   }
 }
@@ -1322,15 +1912,16 @@ class _MushafPageState extends State<MushafPage> {
   @override
   Widget build(BuildContext context) {
     if (loading) return const Center(child: CircularProgressIndicator());
-    return ListView(padding: const EdgeInsets.all(12), children: [
-      const Text('قائمة تلاوة سورة البقرة', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
-      const SizedBox(height: 8),
-      FilledButton.icon(
-        onPressed: busy ? null : importBaqara,
-        icon: const Icon(Icons.download),
-        label: const Text('استيراد تلاوات سورة البقرة الموجودة'),
-      ),
-      const SizedBox(height: 16),
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      const Text('قائمة تلاوة سورة البقرة',
+          style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold, color: kNavy)),
+      const SizedBox(height: 4),
+      const Text('رتّب التسجيلات حسب الآيات، ثم احفظ القائمة لتشغيلها متصلة في الموقع.',
+          style: TextStyle(fontSize: 14, color: Colors.black54)),
+      sectionTitle('إضافة تسجيل'),
+      Card(margin: EdgeInsets.zero, child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       DropdownButtonFormField<String>(
         key: ValueKey('sel-$selectedId'),
         initialValue: selectedId,
@@ -1366,12 +1957,17 @@ class _MushafPageState extends State<MushafPage> {
               selectedId = null; start.clear(); end.clear();
             });
           },
-          child: const Text('إضافة للقائمة'),
+          child: const Text('إضافة'),
         ),
       ]),
-      const SizedBox(height: 16),
-      Text('${items.length} تسجيلاً — اسحب لإعادة الترتيب، ثم احفظ'),
+        ]),
+      )),
+      sectionTitle('القائمة الحالية', count: items.length),
+      const Text('اسحب أي تسجيل لإعادة ترتيبه، ثم اضغط «حفظ القائمة».',
+          style: TextStyle(fontSize: 14, color: Colors.black54)),
       const SizedBox(height: 8),
+      if (items.isEmpty)
+        emptyState(Icons.playlist_play, 'القائمة فارغة. أضف تسجيلاً من الأعلى أو استورد تلاوات سورة البقرة الموجودة.'),
       ReorderableListView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
@@ -1384,7 +1980,7 @@ class _MushafPageState extends State<MushafPage> {
           final e = items[i];
           return Card(
             key: ValueKey('${e['material_id']}-$i'),
-            color: Colors.white,
+            margin: const EdgeInsets.symmetric(vertical: 4),
             child: ListTile(
               leading: const Icon(Icons.drag_handle),
               title: Text('${e['title'] ?? 'تلاوة سورة البقرة'}', maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -1399,7 +1995,14 @@ class _MushafPageState extends State<MushafPage> {
         },
       ),
       const SizedBox(height: 16),
-      FilledButton(onPressed: busy ? null : save, child: const Text('حفظ القائمة')),
+      FilledButton.icon(onPressed: busy ? null : save,
+          icon: const Icon(Icons.save), label: const Text('حفظ القائمة')),
+      const SizedBox(height: 10),
+      OutlinedButton.icon(
+        onPressed: busy ? null : importBaqara,
+        icon: const Icon(Icons.download),
+        label: const Text('استيراد تلاوات سورة البقرة الموجودة'),
+      ),
     ]);
   }
 }
@@ -1468,10 +2071,13 @@ class _LecturesPageState extends State<LecturesPage> {
   @override
   Widget build(BuildContext context) {
     if (loading) return const Center(child: CircularProgressIndicator());
-    return ListView(padding: const EdgeInsets.all(12), children: [
-      Card(color: Colors.white, child: Padding(
-        padding: const EdgeInsets.all(12),
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      Card(margin: EdgeInsets.zero, child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(editing != null ? 'تعديل المحاضرة' : 'إضافة محاضرة جديدة',
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kNavy)),
+          const SizedBox(height: 8),
           ListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('التاريخ'),
@@ -1496,23 +2102,29 @@ class _LecturesPageState extends State<LecturesPage> {
           TextField(controller: mosque, maxLength: 300, decoration: dec('المسجد *')),
           const SizedBox(height: 10),
           Row(children: [
-            FilledButton(onPressed: save,
-                child: Text(editing != null ? 'حفظ التعديلات' : 'إضافة المحاضرة')),
+            Expanded(child: FilledButton.icon(onPressed: save,
+                icon: Icon(editing != null ? Icons.save : Icons.add),
+                label: Text(editing != null ? 'حفظ التعديلات' : 'إضافة المحاضرة'))),
             if (editing != null) ...[
               const SizedBox(width: 10),
-              OutlinedButton(onPressed: reset, child: const Text('إلغاء التعديل')),
+              OutlinedButton(onPressed: reset, child: const Text('إلغاء')),
             ],
           ]),
         ]),
       )),
-      const SizedBox(height: 12),
-      if (lectures.isEmpty) const Center(child: Text('لا توجد محاضرات مضافة.')),
+      sectionTitle('جدول المحاضرات', count: lectures.length),
+      if (lectures.isEmpty)
+        emptyState(Icons.event_busy, 'لا توجد محاضرات مضافة بعد. أضف أول محاضرة من النموذج أعلاه.'),
       for (final l in lectures)
         Card(
-          color: Colors.white,
+          margin: const EdgeInsets.symmetric(vertical: 4),
           child: ListTile(
-            leading: const Icon(Icons.event, color: kGold),
-            title: Text('${l['title']}'),
+            leading: const CircleAvatar(
+              backgroundColor: kCream,
+              child: Icon(Icons.event, color: kGold),
+            ),
+            title: Text('${l['title']}',
+                style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy)),
             subtitle: Text('${fmtDate(l['lecture_date'])} · ${l['lecture_time']} · ${l['mosque']}'),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               IconButton(icon: const Icon(Icons.edit), tooltip: 'تعديل', onPressed: () => setState(() {
@@ -1573,16 +2185,25 @@ class _QuestionsPageState extends State<QuestionsPage> {
     String category = cats.contains(q['category']) ? q['category'] : 'عام';
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      color: Colors.white,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(16),
         child: StatefulBuilder(builder: (c, setLocal) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text('${q['asker_name'] ?? 'بدون اسم'} · ${q['category'] ?? 'عام'}',
-                style: const TextStyle(color: kGold, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 6),
-            Text('${q['question_text'] ?? ''}', style: const TextStyle(fontSize: 16)),
+            Row(children: [
+              const CircleAvatar(
+                radius: 16, backgroundColor: kCream,
+                child: Icon(Icons.person, color: kGold, size: 18),
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: Text('${q['asker_name'] ?? 'بدون اسم'}',
+                  style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
+              Chip(label: Text('${q['category'] ?? 'عام'}'),
+                  visualDensity: VisualDensity.compact),
+            ]),
+            const SizedBox(height: 10),
+            Text('${q['question_text'] ?? ''}',
+                style: const TextStyle(fontSize: 17, height: 1.6)),
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
               key: ValueKey('qcat-$category'),
@@ -1595,6 +2216,13 @@ class _QuestionsPageState extends State<QuestionsPage> {
             TextField(controller: answerCtrl, maxLines: 4, decoration: dec('الإجابة')),
             const SizedBox(height: 10),
             Wrap(spacing: 8, children: [
+              if ('${q['answer_audio_url'] ?? ''}'.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () => showAudioPlayer(context, 'الإجابة الصوتية',
+                      '${q['answer_audio_url']}'),
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('تشغيل الإجابة الصوتية'),
+                ),
               FilledButton(
                 onPressed: () async {
                   if (answerCtrl.text.trim().isEmpty && '${q['answer_audio_url'] ?? ''}'.isEmpty) {
@@ -1619,7 +2247,8 @@ class _QuestionsPageState extends State<QuestionsPage> {
                 },
                 child: Text(isAnswered ? 'حفظ التعديل' : 'نشر الإجابة'),
               ),
-              OutlinedButton(
+              TextButton(
+                style: TextButton.styleFrom(foregroundColor: Colors.red.shade800),
                 onPressed: () async {
                   final ok = await confirm(context,
                       isAnswered ? 'حذف نهائي' : 'رفض / تجاهل',
@@ -1651,16 +2280,24 @@ class _QuestionsPageState extends State<QuestionsPage> {
     return DefaultTabController(
       length: 2,
       child: Column(children: [
-        TabBar(labelColor: kNavy, indicatorColor: kGold, tabs: [
+        Container(
+          color: Colors.white,
+          child: TabBar(
+            labelColor: kNavy, unselectedLabelColor: Colors.black54,
+            indicatorColor: kGold, indicatorWeight: 3,
+            labelStyle: const TextStyle(fontFamily: 'Tajawal', fontSize: 15, fontWeight: FontWeight.bold),
+            tabs: [
           Tab(text: 'بانتظار الإجابة (${pending.length})'),
           Tab(text: 'تمت إجابتها (${answered.length})'),
-        ]),
+            ],
+          ),
+        ),
         Expanded(child: TabBarView(children: [
           pending.isEmpty
-              ? const Center(child: Text('لا أسئلة بانتظار الإجابة.'))
+              ? Center(child: emptyState(Icons.mark_email_read, 'لا أسئلة بانتظار الإجابة. كل شيء مُجاب عنه.'))
               : ListView(children: [for (final q in pending) item(q, false)]),
           answered.isEmpty
-              ? const Center(child: Text('لا أسئلة مجاب عنها بعد.'))
+              ? Center(child: emptyState(Icons.question_answer, 'لا أسئلة مجاب عنها بعد.'))
               : ListView(children: [for (final q in answered) item(q, true)]),
         ])),
       ]),
@@ -1723,11 +2360,12 @@ class _UsersPageState extends State<UsersPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ListView(padding: const EdgeInsets.all(12), children: [
-      Card(color: Colors.white, child: Padding(
-        padding: const EdgeInsets.all(12),
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      Card(margin: EdgeInsets.zero, child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const Text('إضافة مستخدم', style: TextStyle(fontWeight: FontWeight.bold, color: kNavy)),
+          const Text('إضافة مستخدم جديد',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kNavy)),
           const SizedBox(height: 10),
           TextField(controller: name, maxLength: 80, decoration: dec('الاسم *')),
           const SizedBox(height: 10),
@@ -1745,16 +2383,23 @@ class _UsersPageState extends State<UsersPage> {
             onChanged: (v) => setState(() => role = v ?? 'manager'),
           ),
           const SizedBox(height: 10),
-          FilledButton(onPressed: create, child: const Text('إنشاء المستخدم')),
+          FilledButton.icon(onPressed: create, icon: const Icon(Icons.person_add),
+              label: const Text('إنشاء المستخدم')),
         ]),
       )),
-      const SizedBox(height: 12),
+      sectionTitle('المستخدمون الحاليون', count: widget.users.length),
+      if (widget.users.isEmpty)
+        emptyState(Icons.people_outline, 'لا يوجد مستخدمون بعد.'),
       for (final u in widget.users)
         Card(
-          color: Colors.white,
+          margin: const EdgeInsets.symmetric(vertical: 4),
           child: ListTile(
-            leading: const Icon(Icons.person, color: kGold),
-            title: Text('${u['name']}'),
+            leading: const CircleAvatar(
+              backgroundColor: kNavy,
+              child: Icon(Icons.person, color: kGold),
+            ),
+            title: Text('${u['name']}',
+                style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy)),
             subtitle: Text('${u['username']} · ${roleLabels[u['role']] ?? u['role']} · '
                 '${u['status'] == 'inactive' ? 'معطّل' : 'نشط'}'),
             trailing: PopupMenuButton<String>(
@@ -1847,25 +2492,42 @@ class _AuditPageState extends State<AuditPage> {
       Padding(
         padding: const EdgeInsets.all(12),
         child: Column(children: [
-          TextField(decoration: dec('تصفية السجل').copyWith(prefixIcon: const Icon(Icons.search)),
+          TextField(decoration: dec('تصفية السجل', icon: Icons.search),
               onChanged: (v) => setState(() => q = v)),
-          const SizedBox(height: 8),
-          const Text('ملاحظة: سجل اللوحة الأصلي محفوظ في متصفح كل مدير فقط ولا يوجد له API؛ '
-              'هذا السجل يوثق عملياتك من هذا التطبيق على هذا الجهاز.',
-              style: TextStyle(fontSize: 12, color: Colors.grey)),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: kGold.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Row(children: [
+              Icon(Icons.info_outline, color: kNavy),
+              SizedBox(width: 8),
+              Expanded(child: Text(
+                'هذا السجل يوثق عملياتك من هذا التطبيق على هذا الجهاز فقط.',
+                style: TextStyle(fontSize: 13, color: kNavy))),
+            ]),
+          ),
         ]),
       ),
       Expanded(
         child: list.isEmpty
-            ? const Center(child: Text('لا عمليات مسجلة بعد.'))
+            ? Center(child: emptyState(Icons.list_alt, 'لا عمليات مسجلة بعد على هذا الجهاز.'))
             : ListView.builder(
                 itemCount: list.length,
                 itemBuilder: (_, i) {
                   final l = list[i];
-                  return ListTile(
-                    leading: const Icon(Icons.list_alt, color: kGold),
-                    title: Text('${l['action']} — ${l['entity']}'),
-                    subtitle: Text('${l['user']} · ${fmtDate(l['ts'])} · ${l['result']}'),
+                  return Card(
+                    margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                    child: ListTile(
+                      leading: const CircleAvatar(
+                        backgroundColor: kCream,
+                        child: Icon(Icons.list_alt, color: kGold),
+                      ),
+                      title: Text('${l['action']} — ${l['entity']}'),
+                      subtitle: Text('${l['user']} · ${fmtDate(l['ts'])} · ${l['result']}'),
+                    ),
                   );
                 },
               ),
@@ -1955,31 +2617,53 @@ class _DeveloperPageState extends State<DeveloperPage> {
   Widget build(BuildContext context) {
     if (loading) return const Center(child: CircularProgressIndicator());
     if (error != null) {
-      return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Text(error!, textAlign: TextAlign.center),
-        const SizedBox(height: 12),
-        FilledButton(onPressed: load, child: const Text('إعادة المحاولة')),
-      ]));
+      return Center(child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.cloud_off, size: 56, color: kGold),
+          const SizedBox(height: 12),
+          Text(error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
+          const SizedBox(height: 16),
+          FilledButton.icon(onPressed: load,
+              icon: const Icon(Icons.refresh), label: const Text('إعادة المحاولة')),
+        ]),
+      ));
     }
     const fbLabels = {'new': 'جديدة', 'read': 'مقروءة', 'resolved': 'تم حلها', 'archived': 'مؤرشفة'};
     const rvLabels = {'pending': 'بانتظار المراجعة', 'approved': 'منشورة', 'rejected': 'مرفوضة'};
     return RefreshIndicator(
       onRefresh: load,
       child: ListView(padding: const EdgeInsets.all(16), children: [
-        Card(color: Colors.white, child: ListTile(
-          leading: const Icon(Icons.phone_android, color: kGold),
-          title: Text('إصدار التطبيق: ${release['version'] ?? '—'}'),
-          subtitle: Text(release['status'] == 'published'
-              ? 'منشور · ${release['downloads'] ?? 0} تحميل'
-              : 'غير منشور بعد — الرفع والنشر من صفحة إدارة الإصدارات في الموقع'),
-        )),
-        const SizedBox(height: 16),
-        Text('بلاغات المستخدمين (${feedback.length})',
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
-        if (feedback.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('لا توجد بلاغات.')),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: kNavy,
+            borderRadius: BorderRadius.circular(16),
+            border: const Border(bottom: BorderSide(color: kGold, width: 3)),
+          ),
+          child: Row(children: [
+            const CircleAvatar(
+              radius: 26, backgroundColor: kGold,
+              child: Icon(Icons.phone_android, color: kNavy, size: 28),
+            ),
+            const SizedBox(width: 14),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('تطبيق خُطبة — الإصدار ${release['version'] ?? '—'}',
+                  style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 4),
+              Text(release['status'] == 'published'
+                  ? 'منشور · ${release['downloads'] ?? 0} تحميل'
+                  : 'غير منشور بعد — الرفع والنشر من صفحة إدارة الإصدارات في الموقع',
+                  style: const TextStyle(color: kGold, fontSize: 14)),
+            ])),
+          ]),
+        ),
+        sectionTitle('بلاغات المستخدمين', count: feedback.length),
+        if (feedback.isEmpty)
+          emptyState(Icons.mark_email_read, 'لا توجد بلاغات. كل شيء على ما يرام.'),
         for (final item in feedback)
-          Card(color: Colors.white, child: Padding(
-            padding: const EdgeInsets.all(12),
+          Card(margin: const EdgeInsets.symmetric(vertical: 4), child: Padding(
+            padding: const EdgeInsets.all(16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
                 Expanded(child: Text('${item['category'] ?? ''}',
@@ -2011,13 +2695,12 @@ class _DeveloperPageState extends State<DeveloperPage> {
               ]),
             ]),
           )),
-        const SizedBox(height: 16),
-        Text('أسئلة التطبيق وتقييماته (${reviews.length})',
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy)),
-        if (reviews.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('لا توجد مشاركات.')),
+        sectionTitle('أسئلة التطبيق وتقييماته', count: reviews.length),
+        if (reviews.isEmpty)
+          emptyState(Icons.rate_review_outlined, 'لا توجد مشاركات بعد.'),
         for (final item in reviews)
-          Card(color: Colors.white, child: Padding(
-            padding: const EdgeInsets.all(12),
+          Card(margin: const EdgeInsets.symmetric(vertical: 4), child: Padding(
+            padding: const EdgeInsets.all(16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
                 Expanded(child: Text(
@@ -2060,23 +2743,42 @@ class AccountPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(padding: const EdgeInsets.all(16), children: [
-      Card(color: Colors.white, child: ListTile(
-        leading: const Icon(Icons.account_circle, size: 40, color: kGold),
-        title: Text(session!.name),
-        subtitle: Text('${session!.username} · ${roleLabels[session!.role] ?? session!.role}'),
-      )),
-      const SizedBox(height: 16),
+      Container(
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: kNavy,
+          borderRadius: BorderRadius.circular(16),
+          border: const Border(bottom: BorderSide(color: kGold, width: 3)),
+        ),
+        child: Column(children: [
+          const CircleAvatar(
+            radius: 36, backgroundColor: kGold,
+            child: Icon(Icons.person, size: 40, color: kNavy),
+          ),
+          const SizedBox(height: 12),
+          Text(session!.name,
+              style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          Text('${session!.username} · ${roleLabels[session!.role] ?? session!.role}',
+              style: const TextStyle(color: kGold, fontSize: 14)),
+        ]),
+      ),
+      const SizedBox(height: 20),
       FilledButton.icon(
         onPressed: () => showDialog(context: context, builder: (_) => const ChangePasswordDialog()),
         icon: const Icon(Icons.lock),
         label: const Text('تغيير كلمة المرور'),
       ),
-      const SizedBox(height: 10),
+      const SizedBox(height: 12),
       OutlinedButton.icon(
         onPressed: onLogout,
-        icon: const Icon(Icons.logout),
+        icon: const Icon(Icons.logout, color: Colors.red),
         label: const Text('تسجيل الخروج'),
+        style: OutlinedButton.styleFrom(foregroundColor: Colors.red.shade800),
       ),
+      const SizedBox(height: 24),
+      const Center(child: Text('إدارة موقع الشيخ محمد أحمد الهادي الكرار',
+          style: TextStyle(color: Colors.grey, fontSize: 13))),
     ]);
   }
 }
