@@ -1,0 +1,58 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # الملفات الثنائية (أيقونات، gradle-wrapper.jar) ما اترفعت مع الكود،
+      # فنعيد توليد هيكل أندرويد ثم نسترجع كل ملفاتنا المعدّلة
+      - name: Regenerate missing binary scaffold files
+        run: |
+          mkdir -p /tmp/keep
+          for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml; do
+            if [ -f "$f" ]; then mkdir -p "/tmp/keep/$(dirname "$f")"; cp "$f" "/tmp/keep/$f"; fi
+          done
+          flutter create --platforms=android --project-name dsacms_admin --org com.mohamedalahadi .
+          cp -r /tmp/keep/. .
+
+      - name: Download Tajawal fonts
+        run: |
+          mkdir -p assets/fonts
+          curl -L -o assets/fonts/Tajawal-Regular.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Regular.ttf
+          curl -L -o assets/fonts/Tajawal-Bold.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Bold.ttf
+
+      - run: flutter pub get
+      - run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsacms-admin-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish APK as release for direct download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk dsacms-admin.apk
+          gh release view admin-latest >/dev/null 2>&1 || gh release create admin-latest --title "تطبيق إدارة الشيخ محمد أحمد الهادي — APK" --notes "بناء تلقائي من GitHub Actions. توقيع debug، تثبيت مباشر على أندرويد."
+          gh release upload admin-latest dsacms-admin.apk --clobber
