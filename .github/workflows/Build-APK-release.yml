@@ -60,7 +60,27 @@ jobs:
 
       # مفتاح توقيع ثابت محفوظ في كاش Actions حتى يقبل الهاتف التحديثات
       # بدل مفتاح debug الذي يتغيّر مع كل بناء فيظهر «الحزمة غير صالحة»       # تنبيه: بقاء هذا المفتاح رهن ببقاء كاش Actions؛ حذفه أو انتهاؤه يولّد مفتاحاً جديداً فيرفض الهاتف التحديث فوق النسخة الحالية، فلا يُحذف الكاش قبل نقل المفتاح نفسه إلى أسرار GitHub
+      - name: Prepare signing keystore from secrets if present
+        id: dsacms-secrets
+        env:
+          DSACMS_KEYSTORE_BASE64: ${{ secrets.DSACMS_KEYSTORE_BASE64 }}
+          DSACMS_KEYSTORE_PASSWORD: ${{ secrets.DSACMS_KEYSTORE_PASSWORD }}
+          DSACMS_KEY_PASSWORD: ${{ secrets.DSACMS_KEY_PASSWORD }}
+          DSACMS_KEY_ALIAS: ${{ secrets.DSACMS_KEY_ALIAS }}
+        run: |
+          if [ -n "$DSACMS_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DSACMS_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+            echo "DSACMS_KEYSTORE_PASSWORD=$DSACMS_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "DSACMS_KEY_PASSWORD=$DSACMS_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "DSACMS_KEY_ALIAS=$DSACMS_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "from-secrets=true" >> "$GITHUB_OUTPUT"
+            echo "Signing keystore restored from GitHub Secrets."
+          else
+            echo "from-secrets=false" >> "$GITHUB_OUTPUT"
+            echo "No DSACMS_KEYSTORE_BASE64 secret yet; falling back to Actions cache."
+          fi
       - name: Restore signing keystore
+        if: steps.dsacms-secrets.outputs.from-secrets != 'true'
         uses: actions/cache@v4
         with:
           path: android/app/release.keystore
