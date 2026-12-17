@@ -30,7 +30,7 @@ jobs:
       - name: Regenerate missing binary scaffold files
         run: |
           mkdir -p /tmp/keep
-          for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/build.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml android/app/google-services.json; do
+          for f in pubspec.yaml pubspec.lock analysis_options.yaml lib/main.dart android/settings.gradle.kts android/build.gradle.kts android/gradle.properties android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml android/app/src/main/kotlin/com/mohamedalahadi/dsacms_admin/MainActivity.kt android/app/google-services.json; do
             if [ -f "$f" ]; then mkdir -p "/tmp/keep/$(dirname "$f")"; cp "$f" "/tmp/keep/$f"; fi
           done
           if [ -d android/app/src/main/res ]; then mkdir -p /tmp/keep/android/app/src/main; cp -r android/app/src/main/res /tmp/keep/android/app/src/main/; fi
@@ -59,7 +59,7 @@ jobs:
           curl -L -o assets/fonts/Tajawal-Bold.ttf https://github.com/google/fonts/raw/main/ofl/tajawal/Tajawal-Bold.ttf
 
       # مفتاح توقيع ثابت محفوظ في كاش Actions حتى يقبل الهاتف التحديثات
-      # بدل مفتاح debug الذي يتغيّر مع كل بناء فيظهر «الحزمة غير صالحة»
+      # بدل مفتاح debug الذي يتغيّر مع كل بناء فيظهر «الحزمة غير صالحة»       # تنبيه: بقاء هذا المفتاح رهن ببقاء كاش Actions؛ حذفه أو انتهاؤه يولّد مفتاحاً جديداً فيرفض الهاتف التحديث فوق النسخة الحالية، فلا يُحذف الكاش قبل نقل المفتاح نفسه إلى أسرار GitHub
       - name: Restore signing keystore
         uses: actions/cache@v4
         with:
@@ -76,7 +76,7 @@ jobs:
       - run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.3 --build-number=$((200 + ${{ github.run_number }}))
+        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.4 --build-number=$((200 + ${{ github.run_number }}))
 
       - name: Verify APK signature and alignment
         run: |
