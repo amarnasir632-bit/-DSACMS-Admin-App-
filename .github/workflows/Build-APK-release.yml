@@ -76,7 +76,7 @@ jobs:
       - run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.5 --build-number=$((200 + ${{ github.run_number }}))
+        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.6 --build-number=$((200 + ${{ github.run_number }}))
 
       - name: Verify APK signature and alignment
         run: |
