@@ -72,11 +72,12 @@ jobs:
             keytool -genkeypair -v -keystore android/app/release.keystore -alias dsacms-admin -keyalg RSA -keysize 2048 -validity 10000 -storepass dsacms-admin -keypass dsacms-admin -dname "CN=DSACMS Admin, OU=Admin, O=Mohamed Alhadi, L=Khartoum, C=SD"
           fi
           ls -lh android/app/release.keystore
+          cp android/app/release.keystore android/app/release-keystore.jks
 
       - run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.6 --build-number=$((200 + ${{ github.run_number }}))
+        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.7 --build-number=$((200 + ${{ github.run_number }}))
 
       - name: Verify APK signature and alignment
         run: |
