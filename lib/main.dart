@@ -186,6 +186,25 @@ Future<Map<String, dynamic>?> readBiometricRecord() async {
   }
 }
 
+const kBiometricNotEnabledMsg =
+    'الدخول بالبصمة غير مفعّل بعد على هذا الجهاز. '
+    'سجّل دخولك بكلمة المرور أولاً، ثم فعّل الدخول بالبصمة من الداخل '
+    'من «حسابي»؛ وبعدها سيعمل هذا الزر.';
+
+/// زر البصمة يظهر دائماً متى دعم الجهاز بصمة/وجهاً، حتى قبل التفعيل،
+/// وضغطه قبل التفعيل يشرح التفعيل من الداخل بدل إخفائه.
+bool showBiometricButton({required bool supported}) => supported;
+
+/// هل في الجهاز عتاد بصمة/وجه أصلاً (حتى لو لم تُسجّل بصمة بعد)؟
+Future<bool> biometricSupported() async {
+  try {
+    return await localAuth.isDeviceSupported() &&
+        await localAuth.canCheckBiometrics;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// هل الجهاز يدعم البصمة/الوجه وفيه بصمة مسجلة فعلاً؟
 Future<bool> biometricAvailable() async {
   try {
@@ -219,7 +238,9 @@ Future<void> enableBiometricForSession() async {
   await storage.delete(key: kBiometricDeclinedKey);
 }
 
-/// إلغاء التفعيل: عند تسجيل الخروج، أو تغيير كلمة السر، أو طلب المستخدم.
+/// إلغاء التفعيل: عند تغيير كلمة السر، أو انتهاء الجلسة، أو طلب المستخدم.
+/// لا يُلغى عند تسجيل الخروج: الخروج هو بالضبط متى يحتاج المستخدم زر
+/// البصمة في شاشة الدخول، ومسحه هناك كان يخفي الزر بعد التفعيل.
 Future<void> disableBiometric() async {
   try {
     await storage.delete(key: kBiometricKey);
@@ -760,6 +781,8 @@ class App extends StatelessWidget {
     return MaterialApp(
       title: 'إدارة موقع الهادي',
       debugShowCheckedModeBanner: false,
+      // الثيم الفاتح هو الافتراضي دائماً (طلب عمار 2026-12-17)، لا اتباع للنظام.
+      themeMode: ThemeMode.light,
       theme: ThemeData(
         fontFamily: 'Tajawal',
         scaffoldBackgroundColor: kCream,
@@ -949,6 +972,7 @@ class _LoginPageState extends State<LoginPage> {
   String? err;
   Map<String, dynamic>? biometricRecord;
   bool biometricBusy = false;
+  bool biometricDeviceSupported = false;
 
   @override
   void initState() {
@@ -958,11 +982,34 @@ class _LoginPageState extends State<LoginPage> {
 
   Future<void> _loadBiometric() async {
     final record = await readBiometricRecord();
-    if (record == null || !await biometricAvailable()) return;
+    final supported = await biometricSupported();
     if (!mounted) return;
-    setState(() => biometricRecord = record);
+    setState(() {
+      biometricDeviceSupported = supported;
+      biometricRecord = record;
+    });
+    if (record == null || !supported) return;
     // طلب البصمة مرة واحدة تلقائياً، وزرها يبقى متاحاً مع كلمة السر دائماً.
     WidgetsBinding.instance.addPostFrameCallback((_) => biometricLogin());
+  }
+
+  void biometricNotEnabled() {
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('الدخول بالبصمة'),
+        content: const Text(kBiometricNotEnabledMsg,
+            style: TextStyle(fontSize: 15, height: 1.6)),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            style: FilledButton.styleFrom(
+                backgroundColor: kGold, foregroundColor: kNavy),
+            child: const Text('حسناً'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> biometricLogin() async {
@@ -1136,15 +1183,22 @@ class _LoginPageState extends State<LoginPage> {
                               child: CircularProgressIndicator(color: Colors.white))
                           : const Text('تسجيل الدخول'),
                     ),
-                    if (biometricRecord != null) ...[
+                    if (showBiometricButton(
+                        supported: biometricDeviceSupported)) ...[
                       const SizedBox(height: 12),
                       OutlinedButton.icon(
-                        onPressed: (busy || biometricBusy) ? null : biometricLogin,
+                        onPressed: (busy || biometricBusy)
+                            ? null
+                            : (biometricRecord != null
+                                ? biometricLogin
+                                : biometricNotEnabled),
                         icon: biometricBusy
                             ? const SizedBox(height: 20, width: 20,
                                 child: CircularProgressIndicator())
                             : const Icon(Icons.fingerprint, color: kGold),
-                        label: Text('الدخول بالبصمة (${biometricRecord!['username']})'),
+                        label: Text(biometricRecord != null
+                            ? 'الدخول بالبصمة (${biometricRecord!['username']})'
+                            : 'الدخول بالبصمة'),
                       ),
                       const SizedBox(height: 8),
                       const Text(
@@ -1561,8 +1615,8 @@ class _HomePageState extends State<HomePage> {
     if (session == null) { widget.onLogout(); return; }
     await unregisterPushToken();
     await audit('تسجيل خروج', session?.username ?? '');
-    // تسجيل الخروج يلغي تفعيل البصمة لهذا الحساب على هذا الجهاز.
-    await disableBiometric();
+    // لا نمسح تفعيل البصمة عند الخروج حتى يظهر زرها في شاشة الدخول
+    // ويعمل؛ يُلغى فقط من «حسابي» أو بتغيير كلمة المرور أو انتهاء الجلسة.
     session = null;
     api.token = null;
     await storage.delete(key: 'session');
@@ -3759,7 +3813,7 @@ class _AccountPageState extends State<AccountPage> {
                     ? 'مفعّلة لحسابك على هذا الجهاز'
                     : 'تفعيلها لحسابك على هذا الجهاز'),
                 subtitle: const Text(
-                    'تُلغى عند تسجيل الخروج أو تغيير كلمة المرور.'),
+                    'تبقى مفعّلة بعد تسجيل الخروج، وتُلغى من هنا أو بتغيير كلمة المرور.'),
                 value: biometricOn == true,
                 activeThumbColor: kGold,
                 onChanged: biometricBusy ? null : toggleBiometric,
