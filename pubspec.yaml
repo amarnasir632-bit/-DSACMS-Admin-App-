@@ -43,6 +43,10 @@ dependencies:
   # Push حقيقي FCM؛ يحتاج google-services.json في android/app ليعمل حياً.
   firebase_core: ^3.15.2
   firebase_messaging: ^15.2.10
+  # فتح رابط تحميل الإصدار الجديد في المتصفح من داخل التطبيق.
+  url_launcher: ^6.3.2
+  # قراءة إصدار التطبيق المثبّت فعلياً لمقارنته بأحدث إصدار في الموقع.
+  package_info_plus: ^8.3.0
 
 dev_dependencies:
   flutter_test:
