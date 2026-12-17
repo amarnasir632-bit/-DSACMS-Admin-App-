@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -61,6 +63,31 @@ class Api {
     return data;
   }
 
+  // رفع صورة البروفايل (multipart) إلى /auth/avatar؛ الخادم يتحقق من النوع والحجم.
+  Future<void> uploadAvatar(File file) async {
+    final req = http.MultipartRequest('POST', Uri.parse('$kApi/auth/avatar'));
+    if (token != null) req.headers['Authorization'] = 'Bearer $token';
+    req.files.add(await http.MultipartFile.fromPath('image', file.path));
+    http.Response res;
+    try {
+      res = await http.Response.fromStream(
+          await req.send().timeout(const Duration(seconds: 60)));
+    } on TimeoutException {
+      throw ApiError(0, 'انتهت مهلة رفع الصورة. تحقق من الإنترنت وحاول مجدداً.');
+    } on SocketException {
+      throw ApiError(0, 'تعذر الاتصال بالخادم. تحقق من الإنترنت وحاول مجدداً.');
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      dynamic data;
+      try { data = jsonDecode(res.body); } catch (_) {}
+      final msg = (data is Map && (data['error'] ?? data['message']) != null)
+          ? '${data['error'] ?? data['message']}'
+          : 'تعذر رفع الصورة (${res.statusCode}).';
+      if (res.statusCode == 401 && token != null) onUnauthorized?.call();
+      throw ApiError(res.statusCode, msg);
+    }
+  }
+
   Future<Uint8List> bytes(String path) async {
     final res = await http.get(Uri.parse('$kApi$path'), headers: {
       if (token != null) 'Authorization': 'Bearer $token',
@@ -86,8 +113,9 @@ class Session {
   // الصلاحيات الفعلية من الخادم (الدور + منح/سحب فردي) — الخادم هو المرجع،
   // والتطبيق يعرض فقط ما يستطيع الحساب فعله فعلاً.
   final List<String> permissions;
+  bool hasAvatar;
   Session(this.username, this.name, this.role, this.token, this.mustChangePassword,
-      [this.permissions = const []]);
+      [this.permissions = const [], this.hasAvatar = false]);
   bool can(String permission) =>
       role.toLowerCase() == 'admin' || permissions.contains(permission);
   bool get isAdmin => can('users.manage');
@@ -107,6 +135,71 @@ String? pendingSharedAudioName;
 String? pendingSharedAudioMime;
 final sharedAudioSignal = ValueNotifier<int>(0);
 
+// Push حقيقي (FCM): يعمل والتطبيق مقفل بشرط النت وإذن الإشعارات.
+// بلا google-services.json يفشل تهيئة Firebase بهدوء ويبقى إشعار داخل التطبيق.
+bool pushReady = false;
+final pushSignal = ValueNotifier<int>(0);
+final pendingSection = ValueNotifier<String?>(null);
+String? _pushToken;
+
+@pragma('vm:entry-point')
+Future<void> _pushBackgroundHandler(RemoteMessage message) async {
+  // الإشعار نفسه يعرضه النظام؛ لا عمل إضافياً في الخلفية.
+}
+
+Future<void> initPush() async {
+  try {
+    await Firebase.initializeApp();
+    FirebaseMessaging.onBackgroundMessage(_pushBackgroundHandler);
+    pushReady = true;
+  } catch (_) {
+    pushReady = false; // لم يُربط Firebase بعد (لا google-services.json)
+    return;
+  }
+  FirebaseMessaging.onMessage.listen((_) => pushSignal.value++);
+  FirebaseMessaging.onMessageOpenedApp.listen((m) {
+    pendingSection.value = m.data['section']?.toString();
+    pushSignal.value++;
+  });
+  try {
+    final initial = await FirebaseMessaging.instance.getInitialMessage();
+    if (initial != null) pendingSection.value = initial.data['section']?.toString();
+  } catch (_) {}
+}
+
+// بعد الدخول: إذن الإشعارات (أندرويد 13+) ثم تسجيل توكن الجهاز مربوطاً بالمستخدم.
+Future<void> registerPushToken() async {
+  if (!pushReady || session == null) return;
+  try {
+    final settings = await FirebaseMessaging.instance.requestPermission(
+        alert: true, badge: true, sound: true);
+    if (settings.authorizationStatus == AuthorizationStatus.denied) return;
+    _pushToken = await FirebaseMessaging.instance.getToken();
+    if (_pushToken != null) {
+      await api.call('/admin/notifications/push-token', method: 'POST',
+          body: {'registration_token': _pushToken});
+    }
+    FirebaseMessaging.instance.onTokenRefresh.listen((token) async {
+      _pushToken = token;
+      if (session != null) {
+        try {
+          await api.call('/admin/notifications/push-token', method: 'POST',
+              body: {'registration_token': token});
+        } catch (_) {}
+      }
+    });
+  } catch (_) { /* Push اختياري: التطبيق يعمل بدونه */ }
+}
+
+Future<void> unregisterPushToken() async {
+  if (!pushReady || _pushToken == null) return;
+  try {
+    await api.call('/admin/notifications/push-token', method: 'DELETE',
+        body: {'registration_token': _pushToken});
+  } catch (_) {}
+  _pushToken = null;
+}
+
 const audioExtensions = {'mp3','wav','ogg','oga','m4a','aac','flac','opus','wma','amr','3gp'};
 bool isAudioPath(String path) =>
     path.contains('.') && audioExtensions.contains(path.split('.').last.toLowerCase());
@@ -120,6 +213,42 @@ String driveFixUrl(String v) {
   final m = RegExp(r'drive\.google\.com/file/d/([^/]+)').firstMatch(v);
   if (m != null) return 'https://drive.usercontent.google.com/download?id=${m.group(1)}&export=download';
   return v;
+}
+
+// عدّاد شارة قسم تطبيق خُطبة: بلاغات وأسئلة جديدة لم تُشاهد + تنبيهات مطوّر غير مقروءة.
+int developerBadge(Map<dynamic, dynamic> n) =>
+    (int.tryParse('${n['feedback_unseen'] ?? 0}') ?? 0) +
+    (int.tryParse('${n['reviews_unseen'] ?? 0}') ?? 0) +
+    (int.tryParse('${n['alerts_unread'] ?? 0}') ?? 0);
+
+// يتغير عند تغيير صورة البروفايل فتتحدث كل مواضع عرضها فوراً.
+final avatarVersion = ValueNotifier<int>(0);
+
+// صورة بروفايل المستخدم الحالي (تُجلب بجلسته فقط)، أو أيقونة افتراضية.
+class ProfileAvatar extends StatelessWidget {
+  final double radius;
+  final IconData fallbackIcon;
+  const ProfileAvatar({super.key, this.radius = 28, this.fallbackIcon = Icons.person});
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: avatarVersion,
+      builder: (_, __, ___) {
+        if (session?.hasAvatar != true) {
+          return CircleAvatar(radius: radius, backgroundColor: kGold,
+              child: Icon(fallbackIcon, color: kNavy, size: radius));
+        }
+        return FutureBuilder<Uint8List>(
+          future: api.bytes('/auth/avatar'),
+          builder: (_, snap) => CircleAvatar(
+            radius: radius, backgroundColor: kGold,
+            backgroundImage: snap.hasData ? MemoryImage(snap.data!) : null,
+            child: snap.hasData ? null : Icon(fallbackIcon, color: kNavy, size: radius),
+          ),
+        );
+      },
+    );
+  }
 }
 
 // تشغيل الصوت عند الضغط على اسمه: ورقة سفلية بمشغّل كامل (تشغيل/إيقاف/تقديم).
@@ -336,7 +465,8 @@ Widget sectionTitle(String text, {int? count}) => Padding(
         Expanded(child: Text(text,
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: kNavy))),
         if (count != null)
-          Chip(label: Text('$count'), visualDensity: VisualDensity.compact),
+          Chip(label: Text('$count', style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold)),
+            visualDensity: VisualDensity.compact),
       ]),
     );
 
@@ -363,7 +493,11 @@ Widget statusChip(String status) {
   );
 }
 
-void main() => runApp(const App());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await initPush();
+  runApp(const App());
+}
 
 class App extends StatelessWidget {
   const App({super.key});
@@ -415,7 +549,8 @@ class App extends StatelessWidget {
         chipTheme: ChipThemeData(
           backgroundColor: Colors.white,
           selectedColor: kNavy,
-          labelStyle: const TextStyle(fontFamily: 'Tajawal'),
+          // لون صريح إلزامي: بدونه ظهرت الشرائح مستطيلات فارغة في تلفون عمار.
+          labelStyle: const TextStyle(fontFamily: 'Tajawal', color: kNavy),
           side: BorderSide(color: kNavy.withValues(alpha: 0.25)),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         ),
@@ -469,8 +604,8 @@ class _GateState extends State<Gate> {
   }
 
   void _onShared(List<SharedMediaFile> files) {
-    final audios = files.where((f) =>
-        isAudioPath(f.path)).toList();
+    // receive_sharing_intent 1.8.1 لا تعرّف SharedMediaType.audio؛ الامتداد يكفي.
+    final audios = files.where((f) => isAudioPath(f.path)).toList();
     if (audios.isEmpty) return;
     final f = audios.first;
     pendingSharedAudioPath = f.path;
@@ -491,7 +626,8 @@ class _GateState extends State<Gate> {
         if (j['token'] != null && '${j['token']}'.isNotEmpty) {
           session = Session('${j['username'] ?? ''}', '${j['name'] ?? j['username'] ?? ''}',
               '${j['role'] ?? ''}', '${j['token']}', false,
-              [for (final x in (j['permissions'] as List? ?? [])) '$x']);
+              [for (final x in (j['permissions'] as List? ?? [])) '$x'],
+              j['hasAvatar'] == true);
           api.token = session!.token;
           // تحديث الصلاحيات من الخادم عند كل فتح: تغيير الدور/المنح يسري فوراً.
           try {
@@ -500,11 +636,13 @@ class _GateState extends State<Gate> {
               session = Session('${me['username'] ?? session!.username}',
                   '${me['name'] ?? session!.name}', '${me['role'] ?? session!.role}',
                   session!.token, false,
-                  [for (final x in (me['permissions'] as List? ?? [])) '$x']);
+                  [for (final x in (me['permissions'] as List? ?? [])) '$x'],
+                  me['hasAvatar'] == true);
               await storage.write(key: 'session', value: jsonEncode({
                 'username': session!.username, 'name': session!.name,
                 'role': session!.role, 'token': session!.token,
                 'permissions': session!.permissions,
+                'hasAvatar': session!.hasAvatar,
               }));
             }
           } catch (_) { /* بلا إنترنت: نكمل بالصلاحيات المحفوظة */ }
@@ -515,6 +653,7 @@ class _GateState extends State<Gate> {
       api.token = null;
       await storage.delete(key: 'session');
     }
+    if (session != null) registerPushToken();
     if (mounted) setState(() => loading = false);
   }
 
@@ -561,14 +700,17 @@ class _LoginPageState extends State<LoginPage> {
       final u = r['user'] as Map<String, dynamic>;
       session = Session('${u['username']}', '${u['name'] ?? u['username']}',
           '${u['role']}', '${r['token']}', u['mustChangePassword'] == true,
-          [for (final x in (u['permissions'] as List? ?? [])) '$x']);
+          [for (final x in (u['permissions'] as List? ?? [])) '$x'],
+          u['hasAvatar'] == true);
       api.token = session!.token;
       await storage.write(key: 'session', value: jsonEncode({
         'username': session!.username, 'name': session!.name,
         'role': session!.role, 'token': session!.token,
         'permissions': session!.permissions,
+        'hasAvatar': session!.hasAvatar,
       }));
       await audit('تسجيل دخول', session!.username);
+      registerPushToken();
       if (session!.mustChangePassword && mounted) {
         await showDialog(context: context, builder: (_) => ChangePasswordDialog(current: pass.text));
       }
@@ -744,6 +886,7 @@ class _HomePageState extends State<HomePage> {
   List<dynamic> materials = [];
   List<dynamic> categories = [];
   List<dynamic> users = [];
+  Map<String, dynamic> notif = {};
   bool loading = true;
   String? error;
 
@@ -773,6 +916,9 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     sharedAudioSignal.addListener(_consumeSharedAudio);
+    pushSignal.addListener(_onPush);
+    pendingSection.addListener(_openPendingSection);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openPendingSection());
     WidgetsBinding.instance.addPostFrameCallback((_) => _consumeSharedAudio());
     api.onUnauthorized = () {
       if (mounted && session != null) {
@@ -786,7 +932,26 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     sharedAudioSignal.removeListener(_consumeSharedAudio);
+    pushSignal.removeListener(_onPush);
+    pendingSection.removeListener(_openPendingSection);
     super.dispose();
+  }
+
+  void _onPush() {
+    if (!mounted) return;
+    refreshNotifications();
+    snack(context, 'وصل إشعار جديد. راجع «يحتاج انتباهك» في النظرة العامة.');
+  }
+
+  void _openPendingSection() {
+    final section = pendingSection.value;
+    if (!mounted || section == null) return;
+    pendingSection.value = null;
+    final title = section == 'developer' ? 'تطبيق خُطبة'
+        : section == 'questions' ? 'الأسئلة' : 'نظرة عامة';
+    final i = tabs.indexWhere((e) => e.$1 == title);
+    if (i >= 0) setState(() => index = i);
+    refreshNotifications();
   }
 
   // فتح شاشة إضافة مادة بالملف المُشارك، والرفع يبدأ تلقائياً داخلها.
@@ -826,6 +991,7 @@ class _HomePageState extends State<HomePage> {
       materials = (r[0] is List ? r[0] : (r[0]['items'] ?? [])) as List<dynamic>;
       categories = (r[1] is List ? r[1] : (r[1]['items'] ?? [])) as List<dynamic>;
       if (r.length > 2 && r[2] is List) users = r[2] as List<dynamic>;
+      await refreshNotifications();
     } catch (e) {
       error = '$e';
       if (e is ApiError && e.status == 401) await logout();
@@ -835,8 +1001,65 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  // إشعارات داخل التطبيق: تُجلب عند الفتح والتحديث فقط (لا push خارجي).
+  Future<void> refreshNotifications() async {
+    try {
+      final n = await api.call('/admin/notifications');
+      if (n is Map && mounted) {
+        setState(() => notif = Map<String, dynamic>.from(n));
+      }
+    } catch (_) { /* خادم أقدم بلا إشعارات: نتجاهل بصمت */ }
+  }
+
+  int badgeFor(String title) => switch (title) {
+        'تطبيق خُطبة' => developerBadge(notif),
+        'الأسئلة' => int.tryParse('${notif['sheikh_questions_pending'] ?? 0}') ?? 0,
+        _ => 0,
+      };
+
+  Future<void> sendDeveloperAlert() async {
+    final ctrl = TextEditingController();
+    final ok = await showDialog<bool>(context: context, builder: (_) => AlertDialog(
+      title: const Text('تنبيه المطوّر'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Text('اكتب تنبيهاً قصيراً، وسيظهر للمطوّر داخل تطبيق الإدارة عند فتحه.'),
+        const SizedBox(height: 12),
+        TextField(controller: ctrl, maxLines: 4, maxLength: 500,
+            decoration: dec('نص التنبيه')),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false),
+            child: const Text('إلغاء')),
+        FilledButton(onPressed: () => Navigator.pop(context, true),
+            child: const Text('إرسال التنبيه')),
+      ],
+    ));
+    if (ok != true || ctrl.text.trim().length < 3) {
+      if (ok == true && mounted) snack(context, 'اكتب التنبيه أولاً.', error: true);
+      return;
+    }
+    try {
+      await api.call('/admin/notifications/alert', method: 'POST',
+          body: {'message': ctrl.text.trim()});
+      if (mounted) snack(context, 'أُرسل التنبيه إلى المطوّر.');
+      await refreshNotifications();
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    }
+  }
+
+  Future<void> markAlertsRead() async {
+    try {
+      await api.call('/admin/notifications/alerts/read', method: 'POST');
+      await refreshNotifications();
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    }
+  }
+
   Future<void> logout() async {
     if (session == null) { widget.onLogout(); return; }
+    await unregisterPushToken();
     await audit('تسجيل خروج', session?.username ?? '');
     session = null;
     api.token = null;
@@ -848,7 +1071,9 @@ class _HomePageState extends State<HomePage> {
     switch (title) {
       case 'نظرة عامة':
         return Overview(materials: materials, categories: categories, users: users,
-            isAdmin: session!.can('users.manage'), go: (t) {
+            isAdmin: session!.can('users.manage'), notif: notif,
+            onSendAlert: sendDeveloperAlert, onMarkAlertsRead: markAlertsRead,
+            go: (t) {
           final i = tabs.indexWhere((e) => e.$1 == t);
           if (i >= 0) setState(() => index = i);
         });
@@ -866,7 +1091,7 @@ class _HomePageState extends State<HomePage> {
       case 'الأسئلة':
         return QuestionsPage();
       case 'تطبيق خُطبة':
-        return DeveloperPage();
+        return DeveloperPage(onSeen: refreshNotifications);
       case 'المستخدمون':
         return UsersPage(users: users, refresh: refresh);
       case 'سجل العمليات':
@@ -901,10 +1126,7 @@ class _HomePageState extends State<HomePage> {
                 border: Border(bottom: BorderSide(color: kGold, width: 3)),
               ),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const CircleAvatar(
-                  radius: 28, backgroundColor: kGold,
-                  child: Icon(Icons.menu_book, color: kNavy, size: 30),
-                ),
+                const ProfileAvatar(radius: 28, fallbackIcon: Icons.menu_book),
                 const SizedBox(height: 12),
                 Text(session!.name,
                     style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
@@ -920,6 +1142,9 @@ class _HomePageState extends State<HomePage> {
                     style: TextStyle(fontWeight: i == index ? FontWeight.bold : FontWeight.normal)),
                 selected: i == index,
                 selectedTileColor: kGold.withValues(alpha: 0.15),
+                trailing: badgeFor(t[i].$1) > 0
+                    ? Badge(label: Text('${badgeFor(t[i].$1)}'))
+                    : null,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                 onTap: () { setState(() => index = i); Navigator.pop(context); },
               ),
@@ -962,7 +1187,14 @@ class _HomePageState extends State<HomePage> {
         },
         destinations: [
           for (var i = 0; i < shown; i++)
-            NavigationDestination(icon: Icon(t[i].$2), label: t[i].$1),
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: badgeFor(t[i].$1) > 0,
+                label: Text('${badgeFor(t[i].$1)}'),
+                child: Icon(t[i].$2),
+              ),
+              label: t[i].$1,
+            ),
           if (hasMore)
             const NavigationDestination(icon: Icon(Icons.more_horiz), label: 'المزيد'),
         ],
@@ -974,9 +1206,13 @@ class _HomePageState extends State<HomePage> {
 class Overview extends StatelessWidget {
   final List<dynamic> materials, categories, users;
   final bool isAdmin;
+  final Map<String, dynamic> notif;
+  final Future<void> Function() onSendAlert;
+  final Future<void> Function() onMarkAlertsRead;
   final void Function(String) go;
   const Overview({super.key, required this.materials, required this.categories,
-      required this.users, required this.isAdmin, required this.go});
+      required this.users, required this.isAdmin, required this.notif,
+      required this.onSendAlert, required this.onMarkAlertsRead, required this.go});
 
   @override
   Widget build(BuildContext context) {
@@ -1030,6 +1266,67 @@ class Overview extends StatelessWidget {
           ),
         ]),
       ),
+      // بطاقة الإشعارات: تظهر فقط عند وجود جديد (بلاغ/سؤال/تنبيه مطوّر).
+      if (developerBadge(notif) > 0 ||
+          (int.tryParse('${notif['sheikh_questions_pending'] ?? 0}') ?? 0) > 0) ...[
+        sectionTitle('يحتاج انتباهك'),
+        Card(
+          margin: EdgeInsets.zero,
+          color: kGold.withValues(alpha: 0.18),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if ((int.tryParse('${notif['feedback_unseen'] ?? 0}') ?? 0) > 0)
+                Text('بلاغات جديدة عن تطبيق خُطبة: ${notif['feedback_unseen']}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kNavy)),
+              if ((int.tryParse('${notif['reviews_unseen'] ?? 0}') ?? 0) > 0)
+                Text('أسئلة أو تقييمات جديدة بانتظار المراجعة: ${notif['reviews_unseen']}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kNavy)),
+              if ((int.tryParse('${notif['alerts_unread'] ?? 0}') ?? 0) > 0)
+                Text('تنبيهات غير مقروءة للمطوّر: ${notif['alerts_unread']}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kNavy)),
+              if ((int.tryParse('${notif['sheikh_questions_pending'] ?? 0}') ?? 0) > 0)
+                Text('أسئلة للشيخ بانتظار الإجابة: ${notif['sheikh_questions_pending']}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kNavy)),
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                if (developerBadge(notif) > 0)
+                  FilledButton.icon(onPressed: () => go('تطبيق خُطبة'),
+                      icon: const Icon(Icons.notifications_active),
+                      label: const Text('عرض الجديد')),
+                if ((int.tryParse('${notif['sheikh_questions_pending'] ?? 0}') ?? 0) > 0 &&
+                    session!.can('questions.moderate'))
+                  OutlinedButton.icon(onPressed: () => go('الأسئلة'),
+                      icon: const Icon(Icons.question_answer),
+                      label: const Text('أسئلة الشيخ')),
+              ]),
+            ]),
+          ),
+        ),
+      ],
+      // تنبيهات المطوّر الواردة (لأصحاب صلاحية تطبيق خُطبة).
+      if ((notif['alerts'] as List? ?? []).isNotEmpty) ...[
+        sectionTitle('تنبيهات للمطوّر'),
+        Card(
+          margin: EdgeInsets.zero,
+          child: Column(children: [
+            for (final a in (notif['alerts'] as List).take(5))
+              ListTile(
+                leading: Icon(a['is_read'] == true
+                    ? Icons.mark_email_read : Icons.mark_email_unread, color: kGold),
+                title: Text('${a['message'] ?? ''}'),
+                subtitle: Text('${a['sender_name'] ?? ''} · ${fmtDate(a['created_at'])}'),
+              ),
+            if ((int.tryParse('${notif['alerts_unread'] ?? 0}') ?? 0) > 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: OutlinedButton.icon(onPressed: onMarkAlertsRead,
+                    icon: const Icon(Icons.done_all),
+                    label: const Text('تعليم الكل كمقروء')),
+              ),
+          ]),
+        ),
+      ],
       sectionTitle('أرقام سريعة'),
       GridView.count(
         crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
@@ -1050,10 +1347,10 @@ class Overview extends StatelessWidget {
       ),
       const SizedBox(height: 12),
       Wrap(spacing: 8, runSpacing: 8, children: [
-        Chip(label: Text('مؤرشفة: $archived')),
-        Chip(label: Text('بملفات صوتية: $withAudio')),
-        Chip(label: Text('التصنيفات: ${categories.length}')),
-        if (isAdmin) Chip(label: Text('المستخدمون: ${users.length}')),
+        Chip(label: Text('مواد مؤرشفة: $archived',
+            style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold))),
+        Chip(label: Text('مواد بملفات صوتية: $withAudio',
+            style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold))),
       ]),
       sectionTitle('إجراءات سريعة'),
       Wrap(spacing: 8, runSpacing: 8, children: [
@@ -1069,6 +1366,9 @@ class Overview extends StatelessWidget {
         if (session!.isDeveloper && session!.can('content.write'))
           OutlinedButton.icon(onPressed: () => go('تطبيق خُطبة'),
               icon: const Icon(Icons.phone_android), label: const Text('تطبيق خُطبة')),
+        if (notif['can_send_alert'] == true)
+          OutlinedButton.icon(onPressed: onSendAlert,
+              icon: const Icon(Icons.campaign), label: const Text('تنبيه المطوّر')),
       ]),
       sectionTitle('أحدث المواد'),
       Card(
@@ -1168,12 +1468,16 @@ class _ContentListState extends State<ContentList> {
             Padding(
               padding: const EdgeInsets.only(left: 8),
               child: ChoiceChip(
-                label: Text(label),
+                label: Text(label, style: TextStyle(
+                    color: statusFilter == value ? Colors.white : kNavy,
+                    fontWeight: FontWeight.bold)),
+                checkmarkColor: Colors.white,
                 selected: statusFilter == value,
                 onSelected: (_) => setState(() => statusFilter = value),
               ),
             ),
-          Chip(label: Text('${list.length} مادة'), visualDensity: VisualDensity.compact),
+          Chip(label: Text('${list.length} مادة', style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold)),
+              visualDensity: VisualDensity.compact),
         ]),
       ),
       const SizedBox(height: 8),
@@ -2198,7 +2502,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
               const SizedBox(width: 8),
               Expanded(child: Text('${q['asker_name'] ?? 'بدون اسم'}',
                   style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
-              Chip(label: Text('${q['category'] ?? 'عام'}'),
+              Chip(label: Text('${q['category'] ?? 'عام'}', style: const TextStyle(color: kNavy)),
                   visualDensity: VisualDensity.compact),
             ]),
             const SizedBox(height: 10),
@@ -2540,7 +2844,8 @@ class _AuditPageState extends State<AuditPage> {
 // وأسئلة التطبيق وتقييماته بمراجعة قبل النشر، وحالة الإصدار.
 // يظهر فقط لمن لديه صلاحية app_releases.manage (المطوّر ومدير الموقع والنظام).
 class DeveloperPage extends StatefulWidget {
-  const DeveloperPage({super.key});
+  final Future<void> Function()? onSeen;
+  const DeveloperPage({super.key, this.onSeen});
   @override
   State<DeveloperPage> createState() => _DeveloperPageState();
 }
@@ -2566,6 +2871,11 @@ class _DeveloperPageState extends State<DeveloperPage> {
       feedback = (r[0]['items'] ?? []) as List<dynamic>;
       reviews = (r[1]['items'] ?? []) as List<dynamic>;
       release = Map<String, dynamic>.from(r[2] as Map);
+      // الاطلاع هنا يُنقص شارة الجديد في النظرة العامة والتنقل.
+      try {
+        await api.call('/admin/notifications/seen', method: 'POST');
+        await widget.onSeen?.call();
+      } catch (_) {}
     } catch (e) {
       error = '$e';
     } finally {
@@ -2668,7 +2978,8 @@ class _DeveloperPageState extends State<DeveloperPage> {
               Row(children: [
                 Expanded(child: Text('${item['category'] ?? ''}',
                     style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
-                Chip(label: Text(fbLabels[item['status']] ?? '${item['status']}')),
+                Chip(label: Text(fbLabels[item['status']] ?? '${item['status']}',
+                    style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold))),
               ]),
               Text('${item['message'] ?? ''}'),
               const SizedBox(height: 4),
@@ -2706,7 +3017,8 @@ class _DeveloperPageState extends State<DeveloperPage> {
                 Expanded(child: Text(
                     item['kind'] == 'rating' ? 'تقييم ${item['rating'] ?? ''} من 5' : 'سؤال للمطوّر',
                     style: const TextStyle(fontWeight: FontWeight.bold, color: kNavy))),
-                Chip(label: Text(rvLabels[item['status']] ?? '${item['status']}')),
+                Chip(label: Text(rvLabels[item['status']] ?? '${item['status']}',
+                    style: const TextStyle(color: kNavy, fontWeight: FontWeight.bold))),
               ]),
               Text('${item['message'] ?? ''}'),
               if ('${item['answer'] ?? ''}'.isNotEmpty) ...[
@@ -2737,9 +3049,78 @@ class _DeveloperPageState extends State<DeveloperPage> {
   }
 }
 
-class AccountPage extends StatelessWidget {
+class AccountPage extends StatefulWidget {
   final Future<void> Function() onLogout;
   const AccountPage({super.key, required this.onLogout});
+  @override
+  State<AccountPage> createState() => _AccountPageState();
+}
+
+class _AccountPageState extends State<AccountPage> {
+  File? picked;
+  bool busy = false;
+
+  Future<void> pickAvatar() async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    final path = result?.files.single.path;
+    if (path == null) return;
+    final file = File(path);
+    final size = await file.length();
+    if (!mounted) return;
+    if (size > 2 * 1024 * 1024) {
+      snack(context, 'حجم الصورة أكبر من 2 ميغابايت. اختر صورة أصغر.', error: true);
+      return;
+    }
+    setState(() => picked = file);
+  }
+
+  Future<void> saveAvatar() async {
+    if (picked == null) return;
+    setState(() => busy = true);
+    try {
+      await api.uploadAvatar(picked!);
+      session!.hasAvatar = true;
+      avatarVersion.value++;
+      // حفظ الحالة محلياً حتى تظهر الصورة عند الفتح التالي دون انتظار الخادم.
+      final raw = await storage.read(key: 'session');
+      if (raw != null) {
+        final j = jsonDecode(raw) as Map<String, dynamic>;
+        j['hasAvatar'] = true;
+        await storage.write(key: 'session', value: jsonEncode(j));
+      }
+      if (mounted) {
+        setState(() => picked = null);
+        snack(context, 'تم حفظ صورة البروفايل.');
+      }
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> removeAvatar() async {
+    if (!await confirm(context, 'حذف صورة البروفايل',
+        'ستُحذف صورتك الحالية وترجع الأيقونة الافتراضية.', ok: 'حذف')) return;
+    setState(() => busy = true);
+    try {
+      await api.call('/auth/avatar', method: 'DELETE');
+      session!.hasAvatar = false;
+      avatarVersion.value++;
+      final raw = await storage.read(key: 'session');
+      if (raw != null) {
+        final j = jsonDecode(raw) as Map<String, dynamic>;
+        j['hasAvatar'] = false;
+        await storage.write(key: 'session', value: jsonEncode(j));
+      }
+      if (mounted) snack(context, 'حُذفت صورة البروفايل.');
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListView(padding: const EdgeInsets.all(16), children: [
@@ -2751,10 +3132,11 @@ class AccountPage extends StatelessWidget {
           border: const Border(bottom: BorderSide(color: kGold, width: 3)),
         ),
         child: Column(children: [
-          const CircleAvatar(
-            radius: 36, backgroundColor: kGold,
-            child: Icon(Icons.person, size: 40, color: kNavy),
-          ),
+          if (picked != null)
+            CircleAvatar(radius: 36, backgroundColor: kGold,
+                backgroundImage: FileImage(picked!))
+          else
+            const ProfileAvatar(radius: 36),
           const SizedBox(height: 12),
           Text(session!.name,
               style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
@@ -2764,14 +3146,46 @@ class AccountPage extends StatelessWidget {
         ]),
       ),
       const SizedBox(height: 20),
-      FilledButton.icon(
+      // الزر الأساسي الواحد: اختيار صورة، ثم حفظها بعد المعاينة.
+      if (picked == null)
+        FilledButton.icon(
+          onPressed: busy ? null : pickAvatar,
+          icon: const Icon(Icons.photo_camera),
+          label: Text(session!.hasAvatar ? 'تغيير صورة البروفايل' : 'إضافة صورة بروفايل'),
+        )
+      else ...[
+        FilledButton.icon(
+          onPressed: busy ? null : saveAvatar,
+          icon: busy
+              ? const SizedBox(height: 20, width: 20,
+                  child: CircularProgressIndicator(color: Colors.white))
+              : const Icon(Icons.save),
+          label: const Text('حفظ الصورة'),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: busy ? null : () => setState(() => picked = null),
+          icon: const Icon(Icons.close),
+          label: const Text('إلغاء الاختيار'),
+        ),
+      ],
+      if (session!.hasAvatar && picked == null) ...[
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: busy ? null : removeAvatar,
+          icon: const Icon(Icons.delete_outline),
+          label: const Text('حذف صورة البروفايل'),
+        ),
+      ],
+      const SizedBox(height: 12),
+      OutlinedButton.icon(
         onPressed: () => showDialog(context: context, builder: (_) => const ChangePasswordDialog()),
         icon: const Icon(Icons.lock),
         label: const Text('تغيير كلمة المرور'),
       ),
       const SizedBox(height: 12),
       OutlinedButton.icon(
-        onPressed: onLogout,
+        onPressed: widget.onLogout,
         icon: const Icon(Icons.logout, color: Colors.red),
         label: const Text('تسجيل الخروج'),
         style: OutlinedButton.styleFrom(foregroundColor: Colors.red.shade800),
