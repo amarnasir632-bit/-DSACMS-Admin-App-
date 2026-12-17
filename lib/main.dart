@@ -10,7 +10,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 const kCream = Color(0xFFF7F3E8);
 const kGold = Color(0xFFC9A24B);
@@ -220,6 +222,101 @@ int developerBadge(Map<dynamic, dynamic> n) =>
     (int.tryParse('${n['feedback_unseen'] ?? 0}') ?? 0) +
     (int.tryParse('${n['reviews_unseen'] ?? 0}') ?? 0) +
     (int.tryParse('${n['alerts_unread'] ?? 0}') ?? 0);
+
+// ===== تحديث التطبيق و«الجديد في الإصدار» =====
+// بيانات أحدث إصدار تأتي من الموقع فقط: GET /api/admin-app/release
+// (مصدرها الوحيد ثابت ADMIN_APP_RELEASE في خادم الموقع؛ تحديثه هناك
+// يكفي ليعرف التطبيق واللوحة معاً، بلا أي رقم مكرر هنا).
+// إصدار التطبيق الحالي يُقرأ من الحزمة المثبّتة فعلياً حتى لا ينحرف مع البناء.
+
+/// مقارنة رقمي إصدار مثل 1.0.2 و1.1.0؛ تعيد موجباً إن كان [a] أحدث من [b].
+int compareVersions(String a, String b) {
+  List<int> parts(String v) => v
+      .split('+')
+      .first
+      .split('.')
+      .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+      .toList();
+  final pa = parts(a), pb = parts(b);
+  for (var i = 0; i < pa.length || i < pb.length; i++) {
+    final x = i < pa.length ? pa[i] : 0;
+    final y = i < pb.length ? pb[i] : 0;
+    if (x != y) return x.compareTo(y);
+  }
+  return 0;
+}
+
+/// هل إصدار الخادم أحدث من المثبّت؟ رقم البناء أولاً ثم رقم الإصدار.
+bool isNewerRelease({
+  required String currentVersion,
+  required int currentCode,
+  required String latestVersion,
+  required int latestCode,
+}) {
+  if (latestCode > 0 && currentCode > 0 && latestCode != currentCode) {
+    return latestCode > currentCode;
+  }
+  return compareVersions(latestVersion, currentVersion) > 0;
+}
+
+/// «لاحقاً» يؤجل التذكير 24 ساعة فقط، وإصدار أحدث من المؤجَّل يظهر فوراً.
+bool shouldRemindUpdate({
+  required String latestVersion,
+  String? dismissedVersion,
+  DateTime? dismissedAt,
+  required DateTime now,
+}) {
+  if (dismissedVersion == null || dismissedAt == null) return true;
+  if (compareVersions(latestVersion, dismissedVersion) > 0) return true;
+  return now.difference(dismissedAt) >= const Duration(hours: 24);
+}
+
+/// «الجديد في الإصدار» يظهر مرة واحدة لكل إصدار مثبّت لم يُشاهد بعد،
+/// وفقط إن كان الجديد القادم من الخادم يخص الإصدار المثبّت نفسه لا أحدث منه.
+bool shouldShowWhatsNew({
+  required String currentVersion,
+  required String latestVersion,
+  String? lastSeenVersion,
+  required bool hasWhatsNew,
+}) {
+  if (!hasWhatsNew) return false;
+  // الجديد القادم من الخادم يخص إصداره هو؛ لا يُعرض إلا للإصدار المثبّت نفسه.
+  if (compareVersions(latestVersion, currentVersion) != 0) return false;
+  return lastSeenVersion != currentVersion;
+}
+
+class AppRelease {
+  final String version;
+  final int versionCode;
+  final String downloadUrl;
+  final String sizeLabel;
+  final List<String> whatsNew;
+  const AppRelease(this.version, this.versionCode, this.downloadUrl,
+      this.sizeLabel, this.whatsNew);
+  factory AppRelease.fromJson(Map<dynamic, dynamic> j) => AppRelease(
+        '${j['version'] ?? ''}',
+        int.tryParse('${j['versionCode'] ?? 0}') ?? 0,
+        '${j['downloadUrl'] ?? ''}',
+        '${j['sizeLabel'] ?? ''}',
+        [for (final x in (j['whatsNew'] as List? ?? [])) '$x'],
+      );
+}
+
+Widget whatsNewList(List<String> items) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final item in items)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Icon(Icons.check_circle, size: 20, color: kGold),
+              const SizedBox(width: 8),
+              Expanded(child: Text(item, style: const TextStyle(fontSize: 15, height: 1.5))),
+            ]),
+          ),
+      ],
+    );
 
 // يتغير عند تغيير صورة البروفايل فتتحدث كل مواضع عرضها فوراً.
 final avatarVersion = ValueNotifier<int>(0);
@@ -927,6 +1024,149 @@ class _HomePageState extends State<HomePage> {
       }
     };
     refresh();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkAppUpdate());
+  }
+
+  bool _checkingUpdate = false;
+
+  // فحص التحديث عند فتح التطبيق بعد الدخول: صامت تماماً عند الفشل أو بلا نت.
+  Future<void> _checkAppUpdate() async {
+    if (_checkingUpdate || !mounted) return;
+    _checkingUpdate = true;
+    try {
+      // مهلة قصيرة حتى لا يزاحم تحميل النظرة العامة أو شاشة الصوت المُشارك.
+      await Future.delayed(const Duration(milliseconds: 800));
+      if (!mounted || _openingShared || pendingSharedAudioPath != null) return;
+      final data = await api.call('/admin-app/release',
+          timeout: const Duration(seconds: 10));
+      if (!mounted || data is! Map) return;
+      final release = AppRelease.fromJson(data);
+      if (release.version.isEmpty) return;
+      var currentVersion = '';
+      var currentCode = 0;
+      try {
+        final info = await PackageInfo.fromPlatform();
+        currentVersion = info.version;
+        currentCode = int.tryParse(info.buildNumber) ?? 0;
+      } catch (_) { /* منصة بلا بيانات حزمة: نتوقف بصمت */ }
+      if (!mounted || currentVersion.isEmpty) return;
+
+      if (isNewerRelease(
+          currentVersion: currentVersion,
+          currentCode: currentCode,
+          latestVersion: release.version,
+          latestCode: release.versionCode)) {
+        String? dismissedVersion;
+        DateTime? dismissedAt;
+        try {
+          final raw = await storage.read(key: 'app_update_dismissed');
+          if (raw != null) {
+            final j = jsonDecode(raw) as Map<String, dynamic>;
+            dismissedVersion = '${j['version'] ?? ''}';
+            dismissedAt = DateTime.tryParse('${j['at'] ?? ''}');
+          }
+        } catch (_) {}
+        if (!mounted ||
+            !shouldRemindUpdate(
+                latestVersion: release.version,
+                dismissedVersion: dismissedVersion,
+                dismissedAt: dismissedAt,
+                now: DateTime.now())) {
+          return;
+        }
+        await _showUpdateDialog(release, currentVersion);
+        return;
+      }
+
+      // لا إصدار أحدث: أول فتح بعد تثبيت هذا الإصدار يعرض «الجديد فيه» مرة واحدة.
+      final lastSeen = await storage.read(key: 'app_last_seen_version');
+      if (!mounted ||
+          !shouldShowWhatsNew(
+              currentVersion: currentVersion,
+              latestVersion: release.version,
+              lastSeenVersion: lastSeen,
+              hasWhatsNew: release.whatsNew.isNotEmpty)) {
+        return;
+      }
+      await showDialog<void>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text('الجديد في الإصدار $currentVersion'),
+          content: SingleChildScrollView(child: whatsNewList(release.whatsNew)),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              style: FilledButton.styleFrom(
+                  backgroundColor: kGold, foregroundColor: kNavy),
+              child: const Text('حسناً'),
+            ),
+          ],
+        ),
+      );
+      await storage.write(key: 'app_last_seen_version', value: currentVersion);
+    } catch (_) {
+      // بلا نت أو خادم أقدم بلا نقطة النهاية: التطبيق يعمل عادياً بلا إزعاج.
+    } finally {
+      _checkingUpdate = false;
+    }
+  }
+
+  Future<void> _showUpdateDialog(AppRelease release, String currentVersion) async {
+    final download = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('يوجد إصدار جديد'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(
+                'إصدارك الحالي $currentVersion، والجديد ${release.version}'
+                '${release.sizeLabel.isEmpty ? '' : ' (${release.sizeLabel})'}.',
+                style: const TextStyle(fontSize: 15, height: 1.5)),
+            if (release.whatsNew.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('الجديد في الإصدار:',
+                  style: TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold, color: kNavy)),
+              const SizedBox(height: 8),
+              whatsNewList(release.whatsNew),
+            ],
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('لاحقاً')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(
+                backgroundColor: kGold, foregroundColor: kNavy),
+            child: const Text('تحميل الإصدار الجديد'),
+          ),
+        ],
+      ),
+    );
+    if (download == true) {
+      final uri = Uri.tryParse(release.downloadUrl);
+      var opened = false;
+      if (uri != null && uri.scheme == 'https') {
+        try {
+          opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } catch (_) {}
+      }
+      if (!opened && mounted) {
+        snack(context, 'تعذر فتح رابط التحميل. جرّب من صفحة «تطبيق الإدارة» في إدارة الموقع.',
+            error: true);
+      }
+    } else if (download == false) {
+      // «لاحقاً»: تذكير بعد 24 ساعة، لا إخفاء للأبد.
+      await storage.write(
+          key: 'app_update_dismissed',
+          value: jsonEncode({
+            'version': release.version,
+            'at': DateTime.now().toIso8601String(),
+          }));
+    }
   }
 
   @override
