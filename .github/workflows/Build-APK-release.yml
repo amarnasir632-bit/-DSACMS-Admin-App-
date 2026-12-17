@@ -68,7 +68,7 @@ jobs:
 
       - name: Generate signing keystore if missing
         run: |
-          if [ ! -f android/app/release.keystore ]; then
+          if [ ! -f android/app/release.keystore ]; then echo "::error::Signing cache dsacms-release-keystore-v1 is missing; refusing to generate a new key."; exit 1; fi; if false; then
             keytool -genkeypair -v -keystore android/app/release.keystore -alias dsacms-admin -keyalg RSA -keysize 2048 -validity 10000 -storepass dsacms-admin -keypass dsacms-admin -dname "CN=DSACMS Admin, OU=Admin, O=Mohamed Alhadi, L=Khartoum, C=SD"
           fi
           ls -lh android/app/release.keystore
@@ -76,7 +76,7 @@ jobs:
       - run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.4 --build-number=$((200 + ${{ github.run_number }}))
+        run: flutter build apk --release --target-platform android-arm,android-arm64 --build-name=1.0.5 --build-number=$((200 + ${{ github.run_number }}))
 
       - name: Verify APK signature and alignment
         run: |
