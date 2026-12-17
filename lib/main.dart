@@ -395,6 +395,50 @@ String driveFixUrl(String v) {
   return v;
 }
 
+// ضغط الصوت قبل الرفع (طلب الإدارة): تحويل أصلي في أندرويد عبر MediaCodec
+// إلى Opus مونو بثلاثة خيارات، كلها بمعدلات آمنة لكلام واضح بلا تشويه:
+// عالٍ 32kbps (Opus عند هذا المعدل كلام نقي)، متوسط 48kbps، سريع 64kbps.
+// بلا مكتبة خارجية. القناة في MainActivity.kt ويجب حفظه في سير عمل البناء.
+// إن غاب مشفّر Opus في الجهاز رجع AAC بنفس المعدل داخل .m4a.
+const audioCompressChannel = MethodChannel('dsacms_admin/audio_compress');
+const compressOptions = [
+  (id: 'high', label: 'ضغط عالٍ', bitrate: 32000, sampleRate: 24000,
+      desc: 'أصغر حجم، كلام واضح'),
+  (id: 'medium', label: 'ضغط متوسط', bitrate: 48000, sampleRate: 48000,
+      desc: 'توازن الحجم والجودة'),
+  (id: 'fast', label: 'ضغط سريع', bitrate: 64000, sampleRate: 48000,
+      desc: 'ضغط خفيف، جودة أعلى'),
+];
+
+/// هل يستحق الملف الضغط؟ ملف مضغوط أصلاً بمعدل بت منخفض (واتساب opus مثلاً)
+/// لا يُعاد ضغطه: لا توفير ويخسر جودة. بلا مدة معروفة نضغط الكبير فقط.
+bool shouldCompressAudio(
+    {required String ext, required int sizeBytes, int? durationSeconds,
+     int targetBitrate = 48000}) {
+  if (sizeBytes < 1024 * 1024) return false; // أقل من 1MB لا يستحق الانتظار
+  if (durationSeconds != null && durationSeconds > 0) {
+    final bitrate = sizeBytes * 8 / durationSeconds;
+    // قريب من هدف الضغط أو أقل: اتركه كما هو.
+    if (bitrate <= targetBitrate * 1.25) return false;
+    return true;
+  }
+  // بلا مدة: الصيغ المضغوطة أصلاً بمعدل منخفض عادة تُترك، والباقي الكبير يُضغط.
+  if (const {'opus', 'amr'}.contains(ext)) return false;
+  return sizeBytes > 2 * 1024 * 1024;
+}
+
+String formatBytes(int bytes) {
+  if (bytes < 1024) return '$bytes بايت';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} كيلوبايت';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} ميغابايت';
+}
+
+int savingsPercent(int before, int after) =>
+    before <= 0 ? 0 : ((before - after) * 100 / before).round();
+
+String compressedAudioName(String name, [String ext = 'opus']) =>
+    '${fileBasename(name).replaceAll(RegExp(r'\.[^.]+$'), '')}.$ext';
+
 // عدّاد شارة قسم تطبيق خُطبة: بلاغات وأسئلة جديدة لم تُشاهد + تنبيهات مطوّر غير مقروءة.
 int developerBadge(Map<dynamic, dynamic> n) =>
     (int.tryParse('${n['feedback_unseen'] ?? 0}') ?? 0) +
@@ -2129,6 +2173,9 @@ class _MaterialEditorState extends State<MaterialEditor> {
   double? uploadProgress;
   String? uploadMsg;
   String? storageKey;
+  bool compressAudio = true; // ضغط الصوت قبل الرفع، يمكن إيقافه من الشاشة
+  String compressLevel = 'medium';
+  bool compressing = false;
 
   final audioUrl = TextEditingController();
   final pdfUrl = TextEditingController();
@@ -2217,12 +2264,99 @@ class _MaterialEditorState extends State<MaterialEditor> {
       if (mounted) snack(context, 'تعذر العثور على الملف. شاركه من جديد.', error: true);
       return;
     }
-    final size = await f.length();
+    var size = await f.length();
     if (size > 500 * 1024 * 1024) {
       if (mounted) snack(context, 'الحد الأقصى لحجم الملف 500 ميغابايت.', error: true);
       return;
     }
-    final ext = name.split('.').last.toLowerCase();
+    var ext = name.split('.').last.toLowerCase();
+    // مدة الملف: لتعبئة حقل المدة ولقرار الضغط معاً.
+    int? durationSeconds = int.tryParse(duration.text.trim());
+    if (!isPdf && (durationSeconds == null || durationSeconds <= 0)) {
+      try {
+        final probe = AudioPlayer();
+        final d = await probe.setFilePath(f.path);
+        if (d != null && d.inSeconds > 0) {
+          durationSeconds = d.inSeconds;
+          if (duration.text.trim().isEmpty) duration.text = '${d.inSeconds}';
+        }
+        await probe.dispose();
+      } catch (_) {}
+    }
+    // ضغط الصوت قبل الرفع إن استحق. الأصلي لا يُمسّ أبداً؛ المضغوط ملف مؤقت.
+    String? compressNote;
+    final compressOption =
+        compressOptions.firstWhere((o) => o.id == compressLevel);
+    if (!isPdf && compressAudio &&
+        shouldCompressAudio(ext: ext, sizeBytes: size,
+            durationSeconds: durationSeconds,
+            targetBitrate: compressOption.bitrate)) {
+      final before = size;
+      setState(() {
+        busy = true; compressing = true; uploadProgress = 0;
+        uploadMsg = 'جارٍ ضغط الصوت قبل الرفع… الحجم الحالي ${formatBytes(before)}';
+      });
+      // تقدّم الضغط يصل من أندرويد عبر نفس القناة.
+      audioCompressChannel.setMethodCallHandler((call) async {
+        if (call.method == 'progress' && mounted && compressing) {
+          final p = (call.arguments as num?)?.toDouble() ?? 0;
+          setState(() {
+            uploadProgress = p;
+            uploadMsg = 'جارٍ ضغط الصوت قبل الرفع… ${(p * 100).round()}٪ '
+                '(الحجم الحالي ${formatBytes(before)})';
+          });
+        }
+      });
+      try {
+        final outPath = '${Directory.systemTemp.path}/dsacms_compressed_'
+            '${DateTime.now().millisecondsSinceEpoch}.opus';
+        final result = await audioCompressChannel.invokeMapMethod<String, dynamic>(
+            'compress', {'input': f.path, 'output': outPath,
+              'bitrate': compressOption.bitrate,
+              'sampleRate': compressOption.sampleRate});
+        final outFile = File(outPath);
+        final outSize = (result?['size'] as num?)?.toInt() ??
+            (await outFile.exists() ? await outFile.length() : 0);
+        if (outSize > 0 && outSize < before) {
+          f = outFile;
+          ext = result?['format']?.toString() == 'aac' ? 'm4a' : 'opus';
+          name = compressedAudioName(name, ext);
+          mimeType = ext == 'opus' ? 'audio/opus' : 'audio/mp4';
+          size = outSize;
+          compressNote = 'ضُغط الصوت من ${formatBytes(before)} إلى '
+              '${formatBytes(outSize)} (توفير ${savingsPercent(before, outSize)}٪). ';
+        } else {
+          // الضغط لم يوفّر شيئاً: ارفع الأصلي كما هو.
+          if (await outFile.exists()) await outFile.delete();
+          compressNote = 'الضغط لم يقلل الحجم، فيُرفع الأصلي (${formatBytes(before)}). ';
+        }
+      } on PlatformException catch (e) {
+        if (e.code == 'cancelled') {
+          if (mounted) {
+            setState(() { busy = false; uploadMsg = 'أُلغي الضغط، ولم يُرفع شيء. الملف الأصلي كما هو.';
+              uploadProgress = null; });
+          }
+          return;
+        }
+        // فشل الضغط (صيغة لا يدعمها الجهاز مثلاً): لا فقدان، الخيار للمستخدم.
+        if (!mounted) return;
+        final uploadOriginal = await confirm(context, 'تعذر ضغط الصوت',
+            'لم يستطع الجهاز ضغط هذا الملف (${e.message ?? e.code}). '
+            'الملف الأصلي سليم كما هو (${formatBytes(before)}). هل يُرفع الأصلي دون ضغط؟',
+            ok: 'ارفع الأصلي');
+        if (!uploadOriginal) {
+          if (mounted) {
+            setState(() { busy = false; uploadMsg = 'توقف الرفع. الملف الأصلي كما هو.';
+              uploadProgress = null; });
+          }
+          return;
+        }
+        compressNote = 'رُفع الأصلي دون ضغط (${formatBytes(before)}). ';
+      } finally {
+        audioCompressChannel.setMethodCallHandler(null);
+        if (mounted) setState(() => compressing = false);
+      }
+    }
     const audioTypes = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg',
       'oga': 'audio/ogg', 'm4a': 'audio/mp4', 'aac': 'audio/aac', 'flac': 'audio/flac',
       'opus': 'audio/opus', 'wma': 'audio/x-ms-wma', 'amr': 'audio/amr', '3gp': 'audio/3gpp'};
@@ -2231,15 +2365,6 @@ class _MaterialEditorState extends State<MaterialEditor> {
         : (mimeType != null && mimeType.startsWith('audio/')
             ? mimeType.split(';').first
             : (audioTypes[ext] ?? 'audio/mpeg'));
-    // تعبئة المدة تلقائياً من الملف نفسه إن كانت فارغة.
-    if (!isPdf && duration.text.trim().isEmpty) {
-      try {
-        final probe = AudioPlayer();
-        final d = await probe.setFilePath(f.path);
-        if (d != null && d.inSeconds > 0) duration.text = '${d.inSeconds}';
-        await probe.dispose();
-      } catch (_) {}
-    }
     setState(() { busy = true; uploadProgress = 0; uploadMsg = 'جارٍ تجهيز الرفع إلى Cloudflare R2…'; });
     try {
       final prepared = await api.call('/media-upload', method: 'POST', body: {
@@ -2297,9 +2422,9 @@ class _MaterialEditorState extends State<MaterialEditor> {
         if (isPdf) { pdfUrl.text = fileUrl!; } else { audioUrl.text = fileUrl!; }
         storageKey = usedArchive ? null : prepared['storageKey']?.toString();
         if (usedArchive) archiveUrl.text = fileUrl!;
-        uploadMsg = usedArchive
+        uploadMsg = (compressNote ?? '') + (usedArchive
             ? 'تعذر R2؛ حُفظ الملف في أرشيف الإنترنت وأُدرج رابطه الاحتياطي.'
-            : 'تم حفظ الملف في Cloudflare R2 وإدراج رابطه تلقائياً.';
+            : 'تم حفظ الملف في Cloudflare R2 وإدراج رابطه تلقائياً.');
         uploadProgress = null;
       });
       if (mounted) snack(context, 'تم رفع الملف بنجاح.');
@@ -2403,6 +2528,31 @@ class _MaterialEditorState extends State<MaterialEditor> {
           icon: const Icon(Icons.upload_file),
           label: const Text('اختيار ملف صوتي ورفعه إلى R2 (حتى 500MB)'),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('ضغط الصوت قبل الرفع'),
+          subtitle: const Text(
+              'يقلل حجم التسجيل كثيراً بجودة كلام واضحة. الملف الأصلي لا يُمسّ.'),
+          value: compressAudio,
+          onChanged: busy ? null : (v) => setState(() => compressAudio = v),
+        ),
+        if (compressAudio)
+          Wrap(spacing: 8, children: [
+            for (final o in compressOptions)
+              ChoiceChip(
+                label: Text('${o.label} — ${o.desc}'),
+                selected: compressLevel == o.id,
+                onSelected: busy
+                    ? null
+                    : (_) => setState(() => compressLevel = o.id),
+              ),
+          ]),
+        if (compressing)
+          OutlinedButton.icon(
+            onPressed: () => audioCompressChannel.invokeMethod('cancel'),
+            icon: const Icon(Icons.cancel_outlined),
+            label: const Text('إلغاء الضغط'),
+          ),
         const SizedBox(height: 12),
         TextField(controller: duration, keyboardType: TextInputType.number,
             decoration: dec('المدة بالثواني')),
