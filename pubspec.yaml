@@ -47,6 +47,8 @@ dependencies:
   url_launcher: ^6.3.2
   # قراءة إصدار التطبيق المثبّت فعلياً لمقارنته بأحدث إصدار في الموقع.
   package_info_plus: ^8.3.0
+  # الدخول بالبصمة/الوجه: التحقق محلي في الجهاز فقط، لا تُرسل البصمة لأي خادم.
+  local_auth: ^2.3.0
 
 dev_dependencies:
   flutter_test:

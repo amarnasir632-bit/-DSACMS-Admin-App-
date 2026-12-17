@@ -7,9 +7,11 @@ import 'package:file_picker/file_picker.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -129,6 +131,161 @@ class Session {
 final api = Api();
 const storage = FlutterSecureStorage();
 Session? session;
+
+// ===== الدخول بالبصمة/الوجه =====
+// الحقيقة التقنية: البصمة نفسها لا تُحفظ في الحساب ولا على الخادم ولا
+// تغادر الجهاز أبداً؛ نظام الجهاز يتحقق منها محلياً، والتطبيق يفتح بعدها
+// جلسة محفوظة مشفرة في تخزين الجهاز الآمن. لا كلمة سر محفوظة إطلاقاً.
+// عدد البصمات يديره نظام الجهاز (أندرويد يسمح عادة حتى 5 بصمات مسجلة)،
+// والتطبيق لا يرى ولا يميز أي إصبع: أي بصمة مسجلة في الهاتف تفتح الحساب.
+const kBiometricKey = 'biometric_login';
+const kBiometricDeclinedKey = 'biometric_offer_declined_for';
+final localAuth = LocalAuthentication();
+
+const kBiometricExplain =
+    'بصمتك تبقى في هاتفك ولا تُرسل إلى الموقع ولا تُحفظ في حسابك. '
+    'الهاتف يتحقق منها بنفسه، ثم يفتح التطبيق جلستك المحفوظة في هذا الجهاز.\n\n'
+    'يمكنك تسجيل حتى 5 بصمات في إعدادات الهاتف، وأي بصمة مسجلة في هذا '
+    'الهاتف ستفتح الحساب، فلا تسجّل بصمة شخص لا تثق به.';
+
+/// سجل تفعيل البصمة المحفوظ محلياً، أو null إن لم يُفعَّل/كان تالفاً.
+Map<String, dynamic>? parseBiometricRecord(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  try {
+    final j = jsonDecode(raw);
+    if (j is! Map<String, dynamic>) return null;
+    if ('${j['username'] ?? ''}'.isEmpty || '${j['token'] ?? ''}'.isEmpty) {
+      return null;
+    }
+    return j;
+  } catch (_) {
+    return null;
+  }
+}
+
+bool biometricEnabledFor(Map<String, dynamic>? record, String username) =>
+    record != null && record['username'] == username;
+
+/// ما يُحفظ عند التفعيل: جلسة الحساب فقط (رمز الجلسة لا كلمة السر)،
+/// في التخزين الآمن للجهاز، مربوطة باسم المستخدم على هذا الجهاز.
+Map<String, dynamic> biometricRecordJson(Session s) => {
+      'username': s.username,
+      'name': s.name,
+      'role': s.role,
+      'token': s.token,
+      'permissions': s.permissions,
+      'hasAvatar': s.hasAvatar,
+      'enabledAt': DateTime.now().toIso8601String(),
+    };
+
+Future<Map<String, dynamic>?> readBiometricRecord() async {
+  try {
+    return parseBiometricRecord(await storage.read(key: kBiometricKey));
+  } catch (_) {
+    return null;
+  }
+}
+
+/// هل الجهاز يدعم البصمة/الوجه وفيه بصمة مسجلة فعلاً؟
+Future<bool> biometricAvailable() async {
+  try {
+    if (!await localAuth.isDeviceSupported()) return false;
+    if (!await localAuth.canCheckBiometrics) return false;
+    return (await localAuth.getAvailableBiometrics()).isNotEmpty;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// تحقق محلي بالبصمة/الوجه فقط (لا رمز قفل الشاشة)، وفشله لا يحبس المستخدم.
+Future<bool> authenticateBiometric(String reason) async {
+  try {
+    return await localAuth.authenticate(
+      localizedReason: reason,
+      options: const AuthenticationOptions(
+          biometricOnly: true, stickyAuth: true),
+    );
+  } on PlatformException {
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<void> enableBiometricForSession() async {
+  if (session == null) return;
+  await storage.write(
+      key: kBiometricKey, value: jsonEncode(biometricRecordJson(session!)));
+  await storage.delete(key: kBiometricDeclinedKey);
+}
+
+/// إلغاء التفعيل: عند تسجيل الخروج، أو تغيير كلمة السر، أو طلب المستخدم.
+Future<void> disableBiometric() async {
+  try {
+    await storage.delete(key: kBiometricKey);
+  } catch (_) {}
+}
+
+/// تحديث نسخة الجلسة داخل سجل البصمة إن كان مفعّلاً للحساب الحالي
+/// (مثلاً بعد تغيير صورة البروفايل أو تحديث الصلاحيات).
+Future<void> syncBiometricRecord() async {
+  if (session == null) return;
+  final record = await readBiometricRecord();
+  if (biometricEnabledFor(record, session!.username)) {
+    await storage.write(
+        key: kBiometricKey, value: jsonEncode(biometricRecordJson(session!)));
+  }
+}
+
+/// عرض التفعيل بعد أول دخول ناجح بكلمة السر، بموافقة صريحة فقط.
+/// الرفض يُحفظ لهذا الحساب فلا يتكرر العرض، والتفعيل متاح من «حسابي».
+Future<void> offerBiometricAfterLogin(BuildContext context) async {
+  if (session == null) return;
+  final record = await readBiometricRecord();
+  if (biometricEnabledFor(record, session!.username)) {
+    await syncBiometricRecord(); // رمز جلسة جديد بعد دخول بكلمة السر
+    return;
+  }
+  if (record != null) await disableBiometric(); // سجل حساب آخر على هذا الجهاز
+  final declined = await storage.read(key: kBiometricDeclinedKey);
+  if (declined == session!.username) return;
+  if (!await biometricAvailable()) return;
+  if (!context.mounted) return;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (_) => AlertDialog(
+      title: const Text('تفعيل الدخول بالبصمة؟'),
+      content: const SingleChildScrollView(
+          child: Text(kBiometricExplain,
+              style: TextStyle(fontSize: 15, height: 1.6))),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('ليس الآن')),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          style: FilledButton.styleFrom(
+              backgroundColor: kGold, foregroundColor: kNavy),
+          child: const Text('تفعيل البصمة'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true) {
+    await storage.write(key: kBiometricDeclinedKey, value: session!.username);
+    return;
+  }
+  final verified =
+      await authenticateBiometric('أكّد بصمتك لتفعيل الدخول بها لحسابك');
+  if (!context.mounted) return;
+  if (!verified) {
+    snack(context, 'لم يتم التفعيل. يمكنك تفعيل البصمة لاحقاً من «حسابي».',
+        error: true);
+    return;
+  }
+  await enableBiometricForSession();
+  if (context.mounted) snack(context, 'فُعّل الدخول بالبصمة لحسابك على هذا الجهاز.');
+}
 
 // ملف صوتي وصل بمشاركة من تطبيق آخر (واتساب/مسجّل الصوت) وينتظر فتح شاشة الرفع.
 // يبقى محفوظاً حتى بعد تسجيل الدخول إن وصل قبل الدخول.
@@ -717,6 +874,12 @@ class _GateState extends State<Gate> {
 
   Future<void> _restore() async {
     try {
+      // البصمة مفعّلة لهذا الجهاز: لا دخول تلقائي، شاشة الدخول تعرض البصمة
+      // وكلمة السر معاً، والجلسة لا تُفتح إلا بعد تحقق الجهاز من البصمة.
+      if (await readBiometricRecord() != null) {
+        if (mounted) setState(() => loading = false);
+        return;
+      }
       final raw = await storage.read(key: 'session');
       if (raw != null) {
         final j = jsonDecode(raw) as Map<String, dynamic>;
@@ -784,6 +947,83 @@ class _LoginPageState extends State<LoginPage> {
   final pass = TextEditingController();
   bool busy = false, show = false;
   String? err;
+  Map<String, dynamic>? biometricRecord;
+  bool biometricBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBiometric();
+  }
+
+  Future<void> _loadBiometric() async {
+    final record = await readBiometricRecord();
+    if (record == null || !await biometricAvailable()) return;
+    if (!mounted) return;
+    setState(() => biometricRecord = record);
+    // طلب البصمة مرة واحدة تلقائياً، وزرها يبقى متاحاً مع كلمة السر دائماً.
+    WidgetsBinding.instance.addPostFrameCallback((_) => biometricLogin());
+  }
+
+  Future<void> biometricLogin() async {
+    final record = biometricRecord;
+    if (record == null || biometricBusy || busy) return;
+    setState(() { biometricBusy = true; err = null; });
+    try {
+      final verified = await authenticateBiometric(
+          'استخدم بصمتك للدخول إلى حساب ${record['username']}');
+      if (!mounted) return;
+      if (!verified) {
+        setState(() => err =
+            'لم يتم التحقق من البصمة. جرّب مجدداً أو ادخل بكلمة المرور.');
+        return;
+      }
+      session = Session('${record['username']}', '${record['name'] ?? record['username']}',
+          '${record['role'] ?? ''}', '${record['token']}', false,
+          [for (final x in (record['permissions'] as List? ?? [])) '$x'],
+          record['hasAvatar'] == true);
+      api.token = session!.token;
+      // التأكد أن الجلسة ما تزال صالحة وتحديث الصلاحيات من الخادم.
+      try {
+        final me = await api.call('/auth/me');
+        if (me is Map) {
+          session = Session('${me['username'] ?? session!.username}',
+              '${me['name'] ?? session!.name}', '${me['role'] ?? session!.role}',
+              session!.token, false,
+              [for (final x in (me['permissions'] as List? ?? [])) '$x'],
+              me['hasAvatar'] == true);
+        }
+      } on ApiError catch (e) {
+        if (e.status == 401) {
+          // الجلسة انتهت: يُلغى تفعيل البصمة ويلزم دخول بكلمة السر.
+          session = null;
+          api.token = null;
+          await disableBiometric();
+          await storage.delete(key: 'session');
+          if (mounted) {
+            setState(() {
+              biometricRecord = null;
+              err = 'انتهت جلستك. ادخل بكلمة المرور، ويمكنك إعادة تفعيل البصمة.';
+            });
+          }
+          return;
+        }
+        // بلا إنترنت: نكمل بالصلاحيات المحفوظة كما في الاستعادة العادية.
+      }
+      await storage.write(key: 'session', value: jsonEncode({
+        'username': session!.username, 'name': session!.name,
+        'role': session!.role, 'token': session!.token,
+        'permissions': session!.permissions,
+        'hasAvatar': session!.hasAvatar,
+      }));
+      await syncBiometricRecord();
+      await audit('تسجيل دخول بالبصمة', session!.username);
+      registerPushToken();
+      widget.onDone();
+    } finally {
+      if (mounted) setState(() => biometricBusy = false);
+    }
+  }
 
   Future<void> login() async {
     if (user.text.trim().isEmpty || pass.text.isEmpty) {
@@ -811,6 +1051,7 @@ class _LoginPageState extends State<LoginPage> {
       if (session!.mustChangePassword && mounted) {
         await showDialog(context: context, builder: (_) => ChangePasswordDialog(current: pass.text));
       }
+      if (mounted) await offerBiometricAfterLogin(context);
       widget.onDone();
     } catch (e) {
       setState(() => err = (e is ApiError && e.status == 0)
@@ -895,6 +1136,23 @@ class _LoginPageState extends State<LoginPage> {
                               child: CircularProgressIndicator(color: Colors.white))
                           : const Text('تسجيل الدخول'),
                     ),
+                    if (biometricRecord != null) ...[
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: (busy || biometricBusy) ? null : biometricLogin,
+                        icon: biometricBusy
+                            ? const SizedBox(height: 20, width: 20,
+                                child: CircularProgressIndicator())
+                            : const Icon(Icons.fingerprint, color: kGold),
+                        label: Text('الدخول بالبصمة (${biometricRecord!['username']})'),
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                          'بصمتك تبقى في هاتفك ولا تُرسل إلى الموقع. '
+                          'كلمة المرور متاحة دائماً إن لم تعمل البصمة.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 13, color: Colors.grey, height: 1.5)),
+                    ],
                   ]),
                 ),
               ),
@@ -940,8 +1198,10 @@ class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
     try {
       await api.call('/auth/change-password', method: 'POST',
           body: {'currentPassword': cur.text, 'newPassword': nw.text});
+      // تغيير كلمة السر يلغي تفعيل البصمة؛ يعاد تفعيلها من «حسابي».
+      await disableBiometric();
       if (mounted) {
-        snack(context, 'تم تغيير كلمة المرور بنجاح.');
+        snack(context, 'تم تغيير كلمة المرور بنجاح، وأُلغي الدخول بالبصمة. فعّله من «حسابي» إن أردت.');
         Navigator.pop(context);
       }
     } catch (e) {
@@ -1301,6 +1561,8 @@ class _HomePageState extends State<HomePage> {
     if (session == null) { widget.onLogout(); return; }
     await unregisterPushToken();
     await audit('تسجيل خروج', session?.username ?? '');
+    // تسجيل الخروج يلغي تفعيل البصمة لهذا الحساب على هذا الجهاز.
+    await disableBiometric();
     session = null;
     api.token = null;
     await storage.delete(key: 'session');
@@ -3299,6 +3561,55 @@ class AccountPage extends StatefulWidget {
 class _AccountPageState extends State<AccountPage> {
   File? picked;
   bool busy = false;
+  bool? biometricOn;
+  bool biometricSupported = false;
+  bool biometricBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBiometricState();
+  }
+
+  Future<void> _loadBiometricState() async {
+    final record = await readBiometricRecord();
+    final supported = await biometricAvailable();
+    if (!mounted) return;
+    setState(() {
+      biometricOn = biometricEnabledFor(record, session!.username);
+      biometricSupported = supported;
+    });
+  }
+
+  Future<void> toggleBiometric(bool enable) async {
+    if (biometricBusy) return;
+    setState(() => biometricBusy = true);
+    try {
+      if (enable) {
+        final verified = await authenticateBiometric(
+            'أكّد بصمتك لتفعيل الدخول بها لحسابك');
+        if (!mounted) return;
+        if (!verified) {
+          snack(context, 'لم يتم التفعيل. تأكد أن بصمتك مسجلة في إعدادات الهاتف.',
+              error: true);
+          return;
+        }
+        await enableBiometricForSession();
+        if (mounted) {
+          setState(() => biometricOn = true);
+          snack(context, 'فُعّل الدخول بالبصمة لحسابك على هذا الجهاز.');
+        }
+      } else {
+        await disableBiometric();
+        if (mounted) {
+          setState(() => biometricOn = false);
+          snack(context, 'أُلغي الدخول بالبصمة. الدخول بكلمة المرور فقط الآن.');
+        }
+      }
+    } finally {
+      if (mounted) setState(() => biometricBusy = false);
+    }
+  }
 
   Future<void> pickAvatar() async {
     final result = await FilePicker.platform.pickFiles(type: FileType.image);
@@ -3328,6 +3639,7 @@ class _AccountPageState extends State<AccountPage> {
         j['hasAvatar'] = true;
         await storage.write(key: 'session', value: jsonEncode(j));
       }
+      await syncBiometricRecord();
       if (mounted) {
         setState(() => picked = null);
         snack(context, 'تم حفظ صورة البروفايل.');
@@ -3353,6 +3665,7 @@ class _AccountPageState extends State<AccountPage> {
         j['hasAvatar'] = false;
         await storage.write(key: 'session', value: jsonEncode(j));
       }
+      await syncBiometricRecord();
       if (mounted) snack(context, 'حُذفت صورة البروفايل.');
     } catch (e) {
       if (mounted) snack(context, '$e', error: true);
@@ -3417,6 +3730,43 @@ class _AccountPageState extends State<AccountPage> {
           label: const Text('حذف صورة البروفايل'),
         ),
       ],
+      const SizedBox(height: 20),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Row(children: [
+              Icon(Icons.fingerprint, color: kGold, size: 28),
+              SizedBox(width: 10),
+              Expanded(child: Text('الدخول بالبصمة',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kNavy))),
+            ]),
+            const SizedBox(height: 10),
+            const Text(kBiometricExplain,
+                style: TextStyle(fontSize: 14, height: 1.6)),
+            const SizedBox(height: 12),
+            if (biometricOn == null)
+              const Center(child: CircularProgressIndicator())
+            else if (!biometricSupported && biometricOn != true)
+              const Text(
+                  'هذا الجهاز لا يدعم البصمة أو لا توجد بصمة مسجلة فيه. '
+                  'سجّل بصمتك في إعدادات الهاتف أولاً، والدخول بكلمة المرور يعمل كالمعتاد.',
+                  style: TextStyle(fontSize: 14, height: 1.6))
+            else
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(biometricOn == true
+                    ? 'مفعّلة لحسابك على هذا الجهاز'
+                    : 'تفعيلها لحسابك على هذا الجهاز'),
+                subtitle: const Text(
+                    'تُلغى عند تسجيل الخروج أو تغيير كلمة المرور.'),
+                value: biometricOn == true,
+                activeThumbColor: kGold,
+                onChanged: biometricBusy ? null : toggleBiometric,
+              ),
+          ]),
+        ),
+      ),
       const SizedBox(height: 12),
       OutlinedButton.icon(
         onPressed: () => showDialog(context: context, builder: (_) => const ChangePasswordDialog()),
