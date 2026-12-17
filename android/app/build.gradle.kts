@@ -34,9 +34,9 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file("release-keystore.jks")
-            storePassword = "dsacms-admin"
-            keyAlias = "dsacms-admin"
-            keyPassword = "dsacms-admin"
+            storePassword = System.getenv("DSACMS_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() } ?: "dsacms-admin"
+            keyAlias = System.getenv("DSACMS_KEY_ALIAS")?.takeIf { it.isNotEmpty() } ?: "dsacms-admin"
+            keyPassword = System.getenv("DSACMS_KEY_PASSWORD")?.takeIf { it.isNotEmpty() } ?: "dsacms-admin"
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
