@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "654880644082",
+    "project_id": "ammartec",
+    "storage_bucket": "ammartec.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:654880644082:android:8e461807742eab29e5a96b",
+        "android_client_info": {
+          "package_name": "com.mohamedalahadi.dsacms_admin"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAcD-52U9HwEQPwcV7k8NneXhce2Us90jw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
