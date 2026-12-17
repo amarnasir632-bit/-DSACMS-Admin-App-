@@ -34,9 +34,9 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file("release-keystore.jks")
-            storePassword = "dsacms-admin-release"
+            storePassword = "dsacms-admin"
             keyAlias = "dsacms-admin"
-            keyPassword = "dsacms-admin-release"
+            keyPassword = "dsacms-admin"
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -46,7 +46,7 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (file("release-keystore.jks").exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             isShrinkResources = false
         }
