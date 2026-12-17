@@ -2229,17 +2229,8 @@ class _MaterialEditorState extends State<MaterialEditor> {
         categoryId = null;
       }
     }
-    if (widget.sharedPath != null) {
-      if (title.text.trim().isEmpty) {
-        title.text = titleFromFilename(widget.sharedName ?? widget.sharedPath!);
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          uploadFile(File(widget.sharedPath!),
-              widget.sharedName ?? fileBasename(widget.sharedPath!), false,
-              mimeType: widget.sharedMime);
-        }
-      });
+    if (widget.sharedPath != null && title.text.trim().isEmpty) {
+      title.text = titleFromFilename(widget.sharedName ?? widget.sharedPath!);
     }
   }
 
@@ -2498,7 +2489,7 @@ class _MaterialEditorState extends State<MaterialEditor> {
                   child: Icon(Icons.play_arrow, color: kGold)),
               title: Text(widget.sharedName ?? 'ملف صوتي مُشارك',
                   maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: const Text('اضغط للتشغيل — والرفع إلى الموقع يبدأ تلقائياً'),
+              subtitle: const Text('اختر جودة الضغط ثم اضغط «ارفع الآن»'),
               onTap: () => showAudioPlayer(context,
                   widget.sharedName ?? 'ملف صوتي مُشارك', widget.sharedPath!,
                   localFile: true),
@@ -2506,8 +2497,10 @@ class _MaterialEditorState extends State<MaterialEditor> {
           ),
           const SizedBox(height: 12),
         ],
-        TextField(controller: audioUrl, decoration: dec('رابط الملف الصوتي', hint: 'https://media.mohamedalahadi.com/...mp3')),
-        ValueListenableBuilder<TextEditingValue>(
+        if (widget.existing != null)
+          TextField(controller: audioUrl, decoration: dec('رابط الملف الصوتي', hint: 'https://media.mohamedalahadi.com/...mp3')),
+        if (widget.existing != null)
+          ValueListenableBuilder<TextEditingValue>(
           valueListenable: audioUrl,
           builder: (c, v, _) => v.text.trim().isEmpty
               ? const SizedBox.shrink()
@@ -2522,6 +2515,18 @@ class _MaterialEditorState extends State<MaterialEditor> {
                   ),
                 ),
         ),
+        if (widget.sharedPath != null) ...[
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            onPressed: busy
+                ? null
+                : () => uploadFile(File(widget.sharedPath!),
+                    widget.sharedName ?? fileBasename(widget.sharedPath!), false,
+                    mimeType: widget.sharedMime),
+            icon: const Icon(Icons.cloud_upload),
+            label: const Text('ارفع الآن'),
+          ),
+        ],
         const SizedBox(height: 8),
         OutlinedButton.icon(
           onPressed: busy ? null : () => pickAndUpload(false),
@@ -2540,7 +2545,10 @@ class _MaterialEditorState extends State<MaterialEditor> {
           Wrap(spacing: 8, children: [
             for (final o in compressOptions)
               ChoiceChip(
-                label: Text('${o.label} — ${o.desc}'),
+                label: Text('${o.label} — ${o.desc}',
+                    style: TextStyle(
+                        color: compressLevel == o.id ? Colors.white : null)),
+                selectedColor: kNavy,
                 selected: compressLevel == o.id,
                 onSelected: busy
                     ? null
@@ -2557,8 +2565,10 @@ class _MaterialEditorState extends State<MaterialEditor> {
         TextField(controller: duration, keyboardType: TextInputType.number,
             decoration: dec('المدة بالثواني')),
         const SizedBox(height: 12),
-        TextField(controller: pdfUrl, decoration: dec('رابط PDF', hint: 'https://media.mohamedalahadi.com/...pdf')),
-        const SizedBox(height: 8),
+        if (widget.existing != null) ...[
+          TextField(controller: pdfUrl, decoration: dec('رابط PDF', hint: 'https://media.mohamedalahadi.com/...pdf')),
+          const SizedBox(height: 8),
+        ],
         OutlinedButton.icon(
           onPressed: busy ? null : () => pickAndUpload(true),
           icon: const Icon(Icons.picture_as_pdf),
