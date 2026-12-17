@@ -1,0 +1,64 @@
+name: Export DSACMS signing key (temporary)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore DSACMS release signing key from Actions cache
+        id: dsacms-signing-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: android/app/release.keystore
+          key: dsacms-release-keystore-v1
+
+      - name: Encrypt signing bundle
+        env:
+          KEY_EXPORT_PASSPHRASE: ${{ secrets.KEY_EXPORT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.dsacms-signing-cache.outputs.cache-hit }}" != "true" ]; then
+            echo "::error::Signing cache miss; refusing to export or generate a new key."
+            exit 1
+          fi
+          test -f android/app/release.keystore
+          if [ -z "$KEY_EXPORT_PASSPHRASE" ]; then
+            echo "::error::KEY_EXPORT_PASSPHRASE secret is missing."
+            exit 1
+          fi
+          store_password=$(grep 'storePassword' android/app/build.gradle.kts | sed 's/.*?: *"//; s/".*//')
+          key_alias=$(grep 'keyAlias' android/app/build.gradle.kts | sed 's/.*?: *"//; s/".*//')
+          key_password=$(grep 'keyPassword' android/app/build.gradle.kts | sed 's/.*?: *"//; s/".*//')
+          test -n "$store_password"
+          test -n "$key_alias"
+          test -n "$key_password"
+          keytool -list -v -keystore android/app/release.keystore -alias "$key_alias" -storepass "$store_password" | grep -E 'Owner:|SHA256:'
+          mkdir -p dsacms-bundle
+          cp android/app/release.keystore dsacms-bundle/release.keystore
+          umask 077
+          {
+            echo "DSACMS_KEYSTORE_PASSWORD=$store_password"
+            echo "DSACMS_KEY_ALIAS=$key_alias"
+            echo "DSACMS_KEY_PASSWORD=$key_password"
+          } > dsacms-bundle/signing.env
+          chmod 600 dsacms-bundle/release.keystore dsacms-bundle/signing.env
+          tar -czf dsacms-signing-bundle.tar.gz -C dsacms-bundle release.keystore signing.env
+          rm -rf dsacms-bundle
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in dsacms-signing-bundle.tar.gz -out dsacms-signing-bundle.tar.gz.enc -pass env:KEY_EXPORT_PASSPHRASE
+          rm -f dsacms-signing-bundle.tar.gz
+          ls -l dsacms-signing-bundle.tar.gz.enc
+
+      - name: Upload encrypted bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsacms-signing-bundle-encrypted
+          path: dsacms-signing-bundle.tar.gz.enc
+          retention-days: 1
+          if-no-files-found: error
